@@ -1,3 +1,22 @@
+# ios-ginkgo
+
+**Experimental port of [ios-sweet](https://github.com/dipa-studio/ios-sweet) to the Redmi Note 8 (`ginkgo`, Qualcomm SM6125 / Snapdragon 665).**
+
+> Work in progress. Nothing boots iOS on ginkgo yet. Everything below the line is the original ios-sweet README.
+
+ginkgo's Kryo 260 cores (Cortex-A73 + A53, ARMv8.0) have **no 16K translation granule** (`ID_AA64MMFR0_EL1 = 0x1122`, read on hardware), while ios-sweet's XNU uses 16K pages. This fork builds a **4K-page XNU** (`MACHINE_CONFIG=GINKGO`, laid out like xnu's own BCM2837 / Raspberry Pi 3 config) that reuses every SWEET code path and changes only the board deltas in `xnu/patches/0082-ginkgo-4k-machine-config.patch`.
+
+| Milestone | State |
+| --- | --- |
+| Boot shim via `fastboot boot` (header v0, appended DTB) | works |
+| Splash framebuffer (0x5c000000, 1080x2340 a8r8g8b8, read back from the MDP) | works |
+| PSCI 1.0, GICv3 (0x0f200000 / 0x0f300000), virtual timer INTID 19, SGIs | works |
+| Stage-1 MMU with the 4K granule, caches on | works |
+| 4K-page XNU build (`GINKGO`) | in progress |
+| XNU boot, eMMC root (sdhci@4744000), Novatek SPI touch, PM6125 keys | not started |
+
+---
+
 # ios-sweet
 
 **Apple's iOS 16 running on a Redmi Note 10 Pro.**
