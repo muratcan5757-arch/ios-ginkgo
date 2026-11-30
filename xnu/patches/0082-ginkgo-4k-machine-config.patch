@@ -146,7 +146,7 @@ index aca295c..5ff1de3 100644
  SWEET_AES_INC = -I$(SWEET_AES_ROOT)/inc -I$(SWEET_AES_ROOT)/src
  sweet_aes.o_INCFLAGS = $(SWEET_AES_INC)
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index 9a748ea..4553297 100644
+index 9a748ea..e404d0a 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
@@ -177,40 +177,27 @@ index 9a748ea..4553297 100644
  export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := arm64e
  endif
  endif
-diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index 00568d3..57a6879 100644
---- a/osfmk/arm/pmap/pmap.c
-+++ b/osfmk/arm/pmap/pmap.c
-@@ -10981,11 +10981,24 @@ static_assert((_COMM_PAGE32_BASE_ADDRESS & ~ARM_TT_L2_OFFMASK) >= VM_MAX_ADDRESS
-  */
+@@ -337,6 +340,15 @@ ARM64_PLKSEG_ADDR  =0xfffffe0004004000
+ ARM64_LINK_ADDR    =0xfffffe0007004000
+ endif
  
- #elif (ARM_PGSHIFT == 12)
-+#if defined(ARM64_BOARD_CONFIG_GINKGO) && (defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit))
-+/**
-+ * ginkgo: a 4K-page kernel built for the macOS platform (like SWEET), so the
-+ * 64-bit user VA reaches 0x00007FFFFE000000 and the commpage lives inside it,
-+ * exactly as on 16K macOS (see above). 4K pmaps nest the commpage at L1
-+ * (pta_commpage_level = PMAP_TT_L1_LEVEL, 1GB), so the whole L1 entry must be
-+ * the VM-reserved "commpage nesting" region (vm_reserved_regions[]).
-+ */
-+static_assert((_COMM_PAGE64_NESTING_START & ARM_TT_L1_OFFMASK) == 0);
-+static_assert(_COMM_PAGE64_NESTING_SIZE == ARM_TT_L1_SIZE);
-+static_assert((_COMM_PAGE64_BASE_ADDRESS & ~ARM_TT_L1_OFFMASK) == _COMM_PAGE64_NESTING_START);
-+#else
- /**
-  * Ensure that 64-bit devices using 4K pages can nest the commpage completely
-  * above the maximum userspace VA.
-  */
- static_assert((_COMM_PAGE64_BASE_ADDRESS & ~ARM_TT_L1_OFFMASK) >= MACH_VM_MAX_ADDRESS);
-+#endif
- #else
- #error Nested shared page mapping is unsupported on this config
- #endif
++# ginkgo: 4K pages give at most a 39-bit TTBR1 range (38 with the sub-page
++# L1 used here), too small for the ARM_LARGE_MEMORY kernel VA (from -2TB).
++# Use the classic iOS/BCM2837 layout (kernel VA from -128GB) instead.
++ifeq ($(CURRENT_MACHINE_CONFIG),GINKGO)
++LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY
++ARM64_PLKSEG_ADDR  =0xfffffff004004000
++ARM64_LINK_ADDR    =0xfffffff007004000
++endif
++
+ 
+ CFLAGS_ARM64	= -Darm64 -DARM64 -D__ARM64__ -DLP64 -DPAGE_SIZE_FIXED -DVM_KERNEL_LINK_ADDRESS=$(ARM64_LINK_ADDR) \
+ 			$(LARGE_MEMORY_DEFINE) -momit-leaf-frame-pointer -fno-strict-aliasing -D__API__=v4 -mkernel
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index 06bb568..6d62b10 100644
+index 06bb568..d860cb8 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -1828,8 +1828,9 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+@@ -1828,25 +1828,36 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
  #if defined(SWEET)
  /*
   * The reserved low-globals/kernel region is excluded from VM allocation.
@@ -220,9 +207,11 @@ index 06bb568..6d62b10 100644
 + * for a Normal-NC framebuffer alias that survives bootstrap TTBR0 teardown
 + * (one 32MB block with 16K pages, five 2MB blocks with 4K pages on ginkgo).
   */
- #define SWEET_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
+-#define SWEET_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
++/* == VM_MIN_KERNEL_ADDRESS + L2 on ARM_LARGE_MEMORY (sweet); -64GB + 2MB on ginkgo */
++#define SWEET_EARLY_FB_VA (LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE)
  
-@@ -1837,16 +1838,25 @@ static void
+ static void
  sweet_early_map_final(void)
  {
  	const vm_map_address_t va = SWEET_EARLY_FB_VA;
@@ -327,6 +316,22 @@ index 6928957..dc7699a 100644
  #define EARLY_SCALE 2u
  #define EARLY_CELL_W (8u * EARLY_SCALE)
  #define EARLY_CELL_H (16u * EARLY_SCALE)
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index c013288..1dc7c57 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -133,9 +133,10 @@ extern int PAGE_SHIFT_CONST;
+ 
+ /* system-wide values */
+ #define MACH_VM_MIN_ADDRESS_RAW 0x0ULL
+-#if defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)
++#if (defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)) && !defined(ARM64_BOARD_CONFIG_GINKGO)
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #else
++/* ginkgo: 4K pages, TTBR0 covers 38 bits; use the iOS user VA limit. */
+ #define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
+ #endif
+ 
 diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
 index b99c2f4..e1f4282 100644
 --- a/pexpert/pexpert/arm64/SWEET.h
