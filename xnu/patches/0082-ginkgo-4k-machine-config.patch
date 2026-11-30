@@ -146,7 +146,7 @@ index aca295c..5ff1de3 100644
  SWEET_AES_INC = -I$(SWEET_AES_ROOT)/inc -I$(SWEET_AES_ROOT)/src
  sweet_aes.o_INCFLAGS = $(SWEET_AES_INC)
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index 9a748ea..e404d0a 100644
+index 9a748ea..a1566e7 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
@@ -158,17 +158,21 @@ index 9a748ea..e404d0a 100644
  
  endif
  
-@@ -62,6 +62,9 @@ MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000 		-mcpu=apple-a14
+@@ -62,6 +62,13 @@ MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000 		-mcpu=apple-a14
  MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a
  MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
  MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET                -march=armv8.2-a+crypto
 +# ginkgo (SM6125, Kryo 260 = Cortex-A73 + A53): ARMv8.0, no LSE/PAN, no 16K granule.
 +# Reuses all SWEET code paths with ARM64_BOARD_CONFIG_GINKGO selecting the deltas.
-+MACHINE_FLAGS_ARM64_GINKGO = -DARM64_BOARD_CONFIG_SWEET -DARM64_BOARD_CONFIG_GINKGO -march=armv8-a+crypto
++# -mcpu, not -march: Apple clang's Darwin default CPU (apple-m1) otherwise
++# still enables LSE atomics and RCpc (ldapr), which trap on Cortex-A53/A73
++# (first hardware boot: "Undefined kernel instruction" in lck_grp_deallocate).
++# cortex-a53 = ARMv8.0 + CRC + AES/SHA, exactly ginkgo's /proc/cpuinfo features.
++MACHINE_FLAGS_ARM64_GINKGO = -DARM64_BOARD_CONFIG_SWEET -DARM64_BOARD_CONFIG_GINKGO -mcpu=cortex-a53
  
  
  #
-@@ -261,7 +264,7 @@ ifeq ($(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG),)
+@@ -261,7 +268,7 @@ ifeq ($(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG),)
  export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := $(shell echo $(CURRENT_ARCH_CONFIG) | tr A-Z a-z)
  ifneq ($(filter arm64,$(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG)),)
  # sweet's Cortex-A76/A55 have no pointer authentication: stay plain arm64
@@ -177,7 +181,7 @@ index 9a748ea..e404d0a 100644
  export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := arm64e
  endif
  endif
-@@ -337,6 +340,15 @@ ARM64_PLKSEG_ADDR  =0xfffffe0004004000
+@@ -337,6 +344,15 @@ ARM64_PLKSEG_ADDR  =0xfffffe0004004000
  ARM64_LINK_ADDR    =0xfffffe0007004000
  endif
  
