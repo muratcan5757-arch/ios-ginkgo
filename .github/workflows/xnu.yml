@@ -78,7 +78,23 @@ jobs:
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: bash build.sh
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee ../build.log
+
+      - name: Error summary
+        if: always()
+        run: |
+          # The full log is ~45MB; keep the compile/link errors small and separate.
+          mkdir -p out
+          grep -nE ': (fatal )?error:|^ld: |Undefined symbols|undefined symbol|referenced from:|^  "_|\*\*\* \[' build.log \
+            | grep -vE 'patch does not apply|already exists in working|ld: warning' > out/errors.txt || true
+          wc -l out/errors.txt
+          head -200 out/errors.txt
+          echo "### Build errors" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          head -150 out/errors.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Package build tree for local compiles
         if: always()

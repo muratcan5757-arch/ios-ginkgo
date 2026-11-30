@@ -177,6 +177,35 @@ index 9a748ea..4553297 100644
  export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := arm64e
  endif
  endif
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 00568d3..57a6879 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10981,11 +10981,24 @@ static_assert((_COMM_PAGE32_BASE_ADDRESS & ~ARM_TT_L2_OFFMASK) >= VM_MAX_ADDRESS
+  */
+ 
+ #elif (ARM_PGSHIFT == 12)
++#if defined(ARM64_BOARD_CONFIG_GINKGO) && (defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit))
++/**
++ * ginkgo: a 4K-page kernel built for the macOS platform (like SWEET), so the
++ * 64-bit user VA reaches 0x00007FFFFE000000 and the commpage lives inside it,
++ * exactly as on 16K macOS (see above). 4K pmaps nest the commpage at L1
++ * (pta_commpage_level = PMAP_TT_L1_LEVEL, 1GB), so the whole L1 entry must be
++ * the VM-reserved "commpage nesting" region (vm_reserved_regions[]).
++ */
++static_assert((_COMM_PAGE64_NESTING_START & ARM_TT_L1_OFFMASK) == 0);
++static_assert(_COMM_PAGE64_NESTING_SIZE == ARM_TT_L1_SIZE);
++static_assert((_COMM_PAGE64_BASE_ADDRESS & ~ARM_TT_L1_OFFMASK) == _COMM_PAGE64_NESTING_START);
++#else
+ /**
+  * Ensure that 64-bit devices using 4K pages can nest the commpage completely
+  * above the maximum userspace VA.
+  */
+ static_assert((_COMM_PAGE64_BASE_ADDRESS & ~ARM_TT_L1_OFFMASK) >= MACH_VM_MAX_ADDRESS);
++#endif
+ #else
+ #error Nested shared page mapping is unsupported on this config
+ #endif
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 index 06bb568..6d62b10 100644
 --- a/osfmk/arm64/arm_vm_init.c
