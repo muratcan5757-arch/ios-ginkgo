@@ -3,6 +3,7 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
+       mkadt.py OUT.adt --board ginkgo [--dump]   (Redmi Note 8, ginkgo/HARDWARE.md)
 """
 import hashlib, os, struct, sys
 
@@ -62,6 +63,20 @@ def d22ap_product(path=D22AP_ADT):
             return [(k, v) for k, f, v in c.props if not f and k not in ('name', 'AAPL,phandle')]
     raise SystemExit(f'{path}: no /product node')
 
+# ginkgo (Redmi Note 8, SM6125) values, from the live FDT (ginkgo/HARDWARE.md)
+# and the shim's hardware readback. Kernel RAM: the upper banks
+# <0x80000000 1G>, <0xc0000000 2G> are contiguous (3GB) and hold no fixed
+# carve-out (all are below 0x61a00000). The kernel's start.s gives the
+# splash framebuffer (other GB) its own bootstrap L2 table.
+GINKGO = dict(
+    phys_base=0x80000000, mem_size=0xc0000000,
+    gicd=0x0f200000, gicr=0x0f300000,
+    fb=0x5c000000, fb_size=0xf00000, fb_h=2340,
+    # MPIDR Aff1:Aff0: cluster 0 = 4x Kryo 260 Silver (A53, part 0x801),
+    # cluster 1 = 4x Kryo 260 Gold (A73, part 0x800); boot CPU is 0x000.
+    mpidrs=[0x000, 0x001, 0x002, 0x003, 0x100, 0x101, 0x102, 0x103],
+    compatible=('xiaomi,ginkgo', 'qcom,sm6125'),
+)
 u32 = lambda *v: struct.pack('<%dI' % len(v), *v)
 u64 = lambda *v: struct.pack('<%dQ' % len(v), *v)
 cstr = lambda s: s.encode() + b'\0'
@@ -74,13 +89,23 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False):
-    """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
+def build(seed=None, qemu=False, highmem=False, board='sweet'):
+    """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
+    board='ginkgo': Redmi Note 8 values (4K-page GINKGO kernel)."""
+    ginkgo = board == 'ginkgo'
+    assert not (ginkgo and (qemu or highmem)), '--board ginkgo takes no --qemu/--highmem'
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
+    if ginkgo:
+        phys_base, mem_size = GINKGO['phys_base'], GINKGO['mem_size']
+        # start.s maps the framebuffer's GB with its own L2 table: RAM must not share it
+        assert phys_base >> 30 != GINKGO['fb'] >> 30
     # Carve the panic log off the top so the kernel never allocates over it.
     panic_base = phys_base + mem_size - PANIC_LOG_SIZE
     mem_size -= PANIC_LOG_SIZE
     gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
+    if ginkgo:
+        gicd, gicr = GINKGO['gicd'], GINKGO['gicr']
+    fb, fb_size, fb_h = (GINKGO['fb'], GINKGO['fb_size'], GINKGO['fb_h']) if ginkgo else (FB, FB_SIZE, FB_H)
     seed = seed if seed is not None else os.urandom(64)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
@@ -92,8 +117,8 @@ def build(seed=None, qemu=False, highmem=False):
         ('random-seed', seed),
         ('debug-enabled', u32(1)),
         ('embedded-panic-log-size', u32(PANIC_LOG_SIZE)),
-        ('firmware-version', cstr('sweet-shim')),
-        ('system-firmware-version', cstr('sweet-shim')),
+        ('firmware-version', cstr('ginkgo-shim' if ginkgo else 'sweet-shim')),
+        ('system-firmware-version', cstr('ginkgo-shim' if ginkgo else 'sweet-shim')),
         # iBoot's SHA-384 of the boot manifest; /sbin/mount -P 1 exits unless
         # it exists (bind mounts /private/preboot/<hex>/usr/standalone/firmware,
         # tolerating a missing directory). Fixed stand-in value.
@@ -135,6 +160,29 @@ def build(seed=None, qemu=False, highmem=False):
     # QEMU retains its original single-CPU tree: its MPIDRs differ from sweet.
     cpu_nodes = []
     for core in range(1 if qemu else 8):
+        if ginkgo:
+            # Two clusters; XNU matches MPIDR & 0xffff against reg (start.s).
+            mpidr = GINKGO['mpidrs'][core]
+            cpu_nodes.append(node(f'cpu{core}', [
+                ph(),
+                ('device_type', cstr('cpu')),
+                ('compatible', cstr('qcom,kryo260') + cstr('ARM,v8')),
+                ('reg', u32(mpidr)),
+                ('cpu-id', u32(core)),
+                ('cluster-id', u32(mpidr >> 8)),
+                ('cluster-type', u32(0)),  # SMP like sweet; no AMP scheduling
+                ('die-cluster-id', u32(0)),
+                ('cluster-core-id', u32(mpidr & 0xff)),
+                ('l2-cache-id', u32(mpidr >> 8)),  # one L2 per cluster
+                ('state', cstr('running' if core == 0 else 'stopped')),
+                ('timebase-frequency', u32(timebase)),
+                ('clock-frequency', u32(2016000000 if mpidr >> 8 else 1804800000)),
+                ('bus-frequency', u32(100000000)),
+                ('memory-frequency', u32(1866000000)),
+                ('peripheral-frequency', u32(timebase)),
+                ('fixed-frequency', u32(timebase)),
+            ]))
+            continue
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
@@ -191,9 +239,9 @@ def build(seed=None, qemu=False, highmem=False):
 
     fbcon = node('sweet-fbcon', [
         ph(),
-        ('reg', u64(FB, FB_SIZE)),
+        ('reg', u64(fb, fb_size)),
         ('width', u32(FB_W)),
-        ('height', u32(FB_H)),
+        ('height', u32(fb_h)),
         ('stride', u32(FB_STRIDE)),
     ])
 
@@ -229,20 +277,26 @@ def build(seed=None, qemu=False, highmem=False):
     # Identity of the iPhone X whose userland runs here: compatible[0] is
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
+    # ginkgo keeps 'xiaomi,sweet' too: the GINKGO kernel reuses SweetPlatformExpert.
+    board_compat = (cstr(GINKGO['compatible'][0]) + cstr('xiaomi,sweet') + cstr(GINKGO['compatible'][1])
+                    if ginkgo else cstr('xiaomi,sweet') + cstr('qcom,sm7150'))
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + cstr('qcom,sm7150') + cstr('AppleARM')),
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + board_compat + cstr('AppleARM')),
         ('model', cstr('iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu else [ufs]))
+    # ginkgo: eMMC (sdhci@4744000), not UFS; no storage node until its driver exists.
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if (qemu or ginkgo) else [ufs]))
 
 
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv)
+    board = sys.argv[sys.argv.index('--board') + 1] if '--board' in sys.argv else 'sweet'
+    assert board in ('sweet', 'ginkgo'), board
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:
