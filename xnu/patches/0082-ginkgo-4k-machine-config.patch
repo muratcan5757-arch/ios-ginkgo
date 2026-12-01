@@ -26,10 +26,10 @@ index 6630131..9e36519 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/ginkgo_emmc.c b/bsd/dev/ginkgo_emmc.c
 new file mode 100644
-index 0000000..ba9dfc0
+index 0000000..c95544f
 --- /dev/null
 +++ b/bsd/dev/ginkgo_emmc.c
-@@ -0,0 +1,818 @@
+@@ -0,0 +1,976 @@
 +/*
 + * GINKGO internal eMMC root device (Redmi Note 8, SM6125 sdhc_1 @ 0x4744000,
 + * "qcom,sdhci-msm-v5", 8-bit eMMC).
@@ -71,6 +71,10 @@ index 0000000..ba9dfc0
 +
 +/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern addr64_t kvtophys(vm_offset_t va);
++/* osfmk/arm64/caches_asm.s */
++extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
 +
 +/* Standard SDHCI registers (SD Host Controller Spec 3.0/4.x) */
 +#define SDHCI_ARG2              0x00
@@ -86,6 +90,9 @@ index 0000000..ba9dfc0
 +#define SDHCI_SIGNAL_ENABLE     0x38
 +#define SDHCI_CAPS              0x40
 +#define SDHCI_VERSION           0xfc    /* [31:16] host version */
++#define SDHCI_ADMA_ADDR_LO      0x58
++#define SDHCI_ADMA_ADDR_HI      0x5c
++#define SDHCI_ADMA_ERROR        0x54
 +
 +#define PRESENT_CMD_INHIBIT     (1u << 0)
 +#define PRESENT_DAT_INHIBIT     (1u << 1)
@@ -98,6 +105,7 @@ index 0000000..ba9dfc0
 +#define INT_ERROR               (1u << 15)
 +#define INT_ERR_MASK            0xffff0000u
 +
++#define XFER_DMA_EN             (1u << 0)
 +#define XFER_BLKCNT_EN          (1u << 1)
 +#define XFER_AUTO_CMD12         (1u << 2)
 +#define XFER_READ               (1u << 4)
@@ -135,7 +143,8 @@ index 0000000..ba9dfc0
 +#define EXT_CSD_SEC_COUNT       212
 +
 +#define SECTOR                  512u
-+#define MAX_BLOCKS              256u            /* 128 KiB per command */
++#define MAX_BLOCKS              2048u           /* 1 MiB per command (DMA); PIO uses PIO_BLOCKS */
++#define PIO_BLOCKS              256u
 +#define CMD_TIMEOUT_NS          (2ull * NSEC_PER_SEC)
 +#define XFER_TIMEOUT_NS         (10ull * NSEC_PER_SEC)
 +
@@ -150,6 +159,31 @@ index 0000000..ba9dfc0
 +	dev_t bdev;
 +	char name[37];
 +} ge;
++
++/*
++ * Speed knobs (boot-args, all default off until measured on the phone):
++ *   emmchs=1     switch the card and host to High Speed (HS_TIMING, <= 52 MHz)
++ *   emmcdiv=N    SDHCI clock divider for transfers (SD clock = base / 2N)
++ *   emmcdma=1    reads by ADMA2 (32-bit descriptors) straight into the bounce
++ *                buffer; checked against a PIO read at probe, PIO otherwise
++ *   emmcbench=1  time 32 MiB of userdata reads at probe (read-only)
++ */
++static bool emmc_dma;
++static uint32_t emmc_max_blocks = PIO_BLOCKS;
++struct adma2_desc {
++	uint16_t attr;
++	uint16_t len;
++	uint32_t addr;
++};
++#define ADMA2_VALID             (1u << 0)
++#define ADMA2_END               (1u << 1)
++#define ADMA2_TRAN              (2u << 4)
++#define ADMA2_CHUNK             0x8000u         /* 32 KiB per descriptor */
++static struct adma2_desc emmc_adma[MAX_BLOCKS * 512u / ADMA2_CHUNK] __attribute__((aligned(64)));
++#define INT_ADMA_ERROR          (1u << 25)
++#define CTRL1_DMA_MASK          (3u << 3)
++#define CTRL1_ADMA2_32          (2u << 3)
++#define CTRL1_HISPD             (1u << 2)
 +
 +static LCK_GRP_DECLARE(ginkgo_emmc_grp, "ginkgo_emmc");
 +static LCK_MTX_DECLARE(ginkgo_emmc_lock, &ginkgo_emmc_grp);
@@ -220,9 +254,12 @@ index 0000000..ba9dfc0
 +	}
 +}
 +
++static uint8_t emmc_buf[MAX_BLOCKS * 512u] __attribute__((aligned(64)));
++
 +/*
 + * One command. Data commands move `blocks` x 512 bytes through `buf` by PIO
-+ * (multi-block ones with auto CMD12).
++ * (multi-block ones with auto CMD12), or for reads into emmc_buf by ADMA2
++ * when emmc_dma is on.
 + */
 +static int
 +emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp_flags, void *buf, uint32_t blocks,
@@ -241,12 +278,31 @@ index 0000000..ba9dfc0
 +	wr32(SDHCI_INT_STATUS, 0xffffffffu);
 +
 +	uint32_t xfer = 0;
++	bool dma = data && !write && emmc_dma && buf == (void *)emmc_buf;
 +	if (data) {
 +		wr32(SDHCI_BLOCK, (blocks << 16) | SECTOR);
 +		xfer = XFER_BLKCNT_EN | (write ? 0 : XFER_READ);
 +		if (blocks > 1) {
 +			xfer |= XFER_MULTI | XFER_AUTO_CMD12;
 +		}
++	}
++	if (dma) {
++		uint32_t bytes = blocks * SECTOR, nd = 0;
++		uint64_t pa = kvtophys((vm_offset_t)emmc_buf);
++		for (uint32_t o = 0; o < bytes; o += ADMA2_CHUNK, nd++) {
++			uint32_t l = MIN(ADMA2_CHUNK, bytes - o);
++			emmc_adma[nd].addr = (uint32_t)(pa + o);
++			emmc_adma[nd].len = (uint16_t)l;
++			emmc_adma[nd].attr = ADMA2_VALID | ADMA2_TRAN | (o + l >= bytes ? ADMA2_END : 0);
++		}
++		CleanPoC_DcacheRegion((vm_offset_t)emmc_adma, nd * sizeof(emmc_adma[0]));
++		/* no dirty line may be written back over the DMA data */
++		FlushPoC_DcacheRegion((vm_offset_t)emmc_buf, bytes);
++		uint64_t dpa = kvtophys((vm_offset_t)emmc_adma);
++		wr32(SDHCI_ADMA_ADDR_LO, (uint32_t)dpa);
++		wr32(SDHCI_ADMA_ADDR_HI, (uint32_t)(dpa >> 32));
++		wr32(SDHCI_HOST_PWR, (rd32(SDHCI_HOST_PWR) & ~CTRL1_DMA_MASK) | CTRL1_ADMA2_32);
++		xfer |= XFER_DMA_EN;
 +	}
 +	wr32(SDHCI_ARG, arg);
 +	static const uint32_t sdhci_resp[] = {
@@ -267,7 +323,7 @@ index 0000000..ba9dfc0
 +	if (resp) {
 +		*resp = rd32(SDHCI_RESP0);
 +	}
-+	if (data) {
++	if (data && !dma) {
 +		uint32_t *p = buf;
 +		for (uint32_t b = 0; b < blocks; b++) {
 +			error = emmc_wait_int(write ? INT_BUF_WRITE : INT_BUF_READ, XFER_TIMEOUT_NS, NULL);
@@ -287,8 +343,14 @@ index 0000000..ba9dfc0
 +	if (data || resp_flags == CMD_RESP_48_BUSY) {
 +		error = emmc_wait_int(INT_XFER_DONE, XFER_TIMEOUT_NS, NULL);
 +		if (error) {
-+			printf("GINKGO EMMC: CMD%u transfer did not complete\n", idx);
++			printf("GINKGO EMMC: CMD%u transfer did not complete%s (adma err 0x%x)\n", idx,
++			    dma ? " (DMA)" : "", dma ? rd32(SDHCI_ADMA_ERROR) : 0);
 +		}
++	}
++	if (dma) {
++		/* drop lines speculatively fetched during the DMA (none are dirty) */
++		FlushPoC_DcacheRegion((vm_offset_t)emmc_buf, blocks * SECTOR);
++		wr32(SDHCI_HOST_PWR, rd32(SDHCI_HOST_PWR) & ~CTRL1_DMA_MASK);
 +	}
 +	return error;
 +}
@@ -296,7 +358,7 @@ index 0000000..ba9dfc0
 +static int
 +emmc_read(uint64_t sector, uint32_t count, void *buf)
 +{
-+	if (sector > UINT32_MAX || count == 0 || count > MAX_BLOCKS) {
++	if (sector > UINT32_MAX || count == 0 || count > emmc_max_blocks) {
 +		return EINVAL;
 +	}
 +	return emmc_cmd(count > 1 ? MMC_READ_MULTI : MMC_READ_SINGLE, (uint32_t)sector,
@@ -307,7 +369,7 @@ index 0000000..ba9dfc0
 +static int
 +emmc_write(uint64_t sector, uint32_t count, void *buf)
 +{
-+	if (!ge.writable || !ge.nsectors || count == 0 || count > MAX_BLOCKS ||
++	if (!ge.writable || !ge.nsectors || count == 0 || count > PIO_BLOCKS ||
 +	    sector < ge.first_sector || sector - ge.first_sector >= ge.nsectors ||
 +	    count > ge.nsectors - (sector - ge.first_sector) || sector + count - 1 > UINT32_MAX) {
 +		printf("GINKGO EMMC: refusing write of %u sectors at 0x%llx\n", count, sector);
@@ -317,7 +379,6 @@ index 0000000..ba9dfc0
 +	           CMD_RESP_48, buf, count, true, NULL);
 +}
 +
-+static uint8_t emmc_buf[MAX_BLOCKS * SECTOR] __attribute__((aligned(64)));
 +
 +/*
 + * ABL shuts sdhc_1 down before it jumps to us (boot 12/13: power control 0,
@@ -449,8 +510,21 @@ index 0000000..ba9dfc0
 +		return error;
 +	}
 +
-+	/* Transfer clock: legacy timing (<= 26 MHz) unless the base is unknown. */
-+	uint32_t div = base_mhz ? (base_mhz + 2 * 25 - 1) / (2 * 25) : 8;
++	/* Transfer clock: legacy timing (<= 26 MHz), or High Speed (<= 52 MHz) with emmchs=1. */
++	uint32_t hs = 0, div = 0;
++	PE_parse_boot_argn("emmchs", &hs, sizeof(hs));
++	uint32_t target = hs ? 52 : 25;
++	div = base_mhz ? (base_mhz + 2 * target - 1) / (2 * target) : 8;
++	PE_parse_boot_argn("emmcdiv", &div, sizeof(div));
++	if (hs) {
++		/* CMD6 WRITE_BYTE EXT_CSD[185] HS_TIMING = 1, then the host's high-speed bit */
++		int e = emmc_cmd(MMC_SWITCH, (3u << 24) | (185u << 16) | (1u << 8), CMD_RESP_48_BUSY,
++		    NULL, 0, false, &r);
++		if (!e) {
++			wr32(SDHCI_HOST_PWR, rd32(SDHCI_HOST_PWR) | CTRL1_HISPD);
++		}
++		printf("GINKGO EMMC: HS_TIMING switch: %d R1 0x%08x\n", e, r);
++	}
 +	emmc_set_clock(div);
 +	/* 8-bit bus: EXT_CSD[183] BUS_WIDTH = 2, then the host. */
 +	error = emmc_cmd(MMC_SWITCH, (3u << 24) | (183u << 16) | (2u << 8), CMD_RESP_48_BUSY,
@@ -458,8 +532,9 @@ index 0000000..ba9dfc0
 +	if (!error) {
 +		wr32(SDHCI_HOST_PWR, rd32(SDHCI_HOST_PWR) | CTRL1_8BIT);
 +	}
-+	printf("GINKGO EMMC: 8-bit bus: %d, clock div %u: ctrl1/pwr 0x%08x clk 0x%08x\n",
-+	    error, div, rd32(SDHCI_HOST_PWR), rd32(SDHCI_CLK_TO_RST));
++	printf("GINKGO EMMC: 8-bit bus: %d, clock div %u (%u MHz base -> ~%u kHz%s): ctrl1/pwr 0x%08x clk 0x%08x\n",
++	    error, div, base_mhz, div ? base_mhz * 1000 / (2 * div) : base_mhz * 1000, hs ? ", HS" : "",
++	    rd32(SDHCI_HOST_PWR), rd32(SDHCI_CLK_TO_RST));
 +	return 0;               /* a failed bus-width switch still leaves a working 1-bit bus */
 +}
 +
@@ -609,7 +684,8 @@ index 0000000..ba9dfc0
 +		uint64_t pos = off + done;
 +		uint64_t sector = pos / SECTOR;
 +		uint32_t skip = (uint32_t)(pos % SECTOR);
-+		uint32_t want = MIN(count - done, (uint32_t)sizeof(emmc_buf) - skip);
++		uint32_t chunk = (rd ? emmc_max_blocks : PIO_BLOCKS) * SECTOR;
++		uint32_t want = MIN(count - done, chunk - skip);
 +		uint32_t n = (skip + want + SECTOR - 1) / SECTOR;
 +		if (rd) {
 +			error = emmc_read(ge.first_sector + sector, n, emmc_buf);
@@ -665,10 +741,10 @@ index 0000000..ba9dfc0
 +	case DKIOCSYNCHRONIZECACHE:
 +		return 0;               /* every write completes before it returns */
 +	case DKIOCGETMAXBLOCKCOUNTREAD:
-+		*o = MAX_BLOCKS;
++		*o = emmc_max_blocks;
 +		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTWRITE:
-+		*o = ge.writable ? MAX_BLOCKS : 0;
++		*o = ge.writable ? PIO_BLOCKS : 0;
 +		return 0;
 +	case DKIOCGETMAXSEGMENTCOUNTREAD:
 +	case DKIOCGETMAXSEGMENTCOUNTWRITE:
@@ -781,7 +857,7 @@ index 0000000..ba9dfc0
 +	if (!error) {
 +		uint64_t t0 = mach_absolute_time(), ns;
 +		for (int i = 0; i < 64 && !error; i++) {        /* 64 x 128 KiB = 8 MiB */
-+			error = emmc_read(ge.first_sector + (uint64_t)i * MAX_BLOCKS, MAX_BLOCKS, emmc_buf);
++			error = emmc_read(ge.first_sector + (uint64_t)i * PIO_BLOCKS, PIO_BLOCKS, emmc_buf);
 +		}
 +		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 +		printf("GINKGO EMMC: read 8 MiB of userdata in %llu ms (%d); first bytes %02x %02x %02x %02x\n",
@@ -789,6 +865,85 @@ index 0000000..ba9dfc0
 +	}
 +	lck_mtx_unlock(&ginkgo_emmc_lock);
 +	printf("GINKGO EMMC: self-test %s (%d)\n", error ? "FAILED" : "passed", error);
++}
++
++static uint64_t
++emmc_sum(const uint8_t *p, uint32_t n)
++{
++	uint64_t h = 1469598103934665603ull;
++	for (uint32_t i = 0; i < n; i += 8) {
++		uint64_t v;
++		memcpy(&v, p + i, 8);
++		h = (h ^ v) * 1099511628211ull;
++	}
++	return h;
++}
++
++/* Time `mib` MiB of partition reads in emmc_max_blocks chunks; returns kB/s. */
++static uint32_t
++emmc_bench(uint32_t mib, int *errp)
++{
++	uint32_t per = emmc_max_blocks, n = mib * 2048u / per;
++	int error = 0;
++	uint64_t t0 = mach_absolute_time(), ns;
++	for (uint32_t i = 0; i < n && !error; i++) {
++		error = emmc_read(ge.first_sector + (uint64_t)i * per, per, emmc_buf);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	*errp = error;
++	return ns ? (uint32_t)((uint64_t)mib * 1024u * NSEC_PER_SEC / ns) : 0;
++}
++
++/* emmcdma / emmcbench: called with the lock held, partition known. */
++static void
++emmc_speed_setup(void)
++{
++	uint32_t want_dma = 0, bench = 0;
++	PE_parse_boot_argn("emmcdma", &want_dma, sizeof(want_dma));
++	PE_parse_boot_argn("emmcbench", &bench, sizeof(bench));
++	int e = 0;
++	if (bench) {
++		uint32_t kbs = emmc_bench(32, &e);
++		printf("GINKGO EMMC: BENCH PIO 32 MiB: %u kB/s (%d)\n", kbs, e);
++	}
++	if (!want_dma) {
++		return;
++	}
++	uint64_t pa = kvtophys((vm_offset_t)emmc_buf), dpa = kvtophys((vm_offset_t)emmc_adma);
++	uint64_t pa_end = kvtophys((vm_offset_t)emmc_buf + sizeof(emmc_buf) - 1);
++	if (!pa || (pa >> 32) || (dpa >> 32) || pa_end != pa + sizeof(emmc_buf) - 1) {
++		printf("GINKGO EMMC: DMA OFF: buffer pa 0x%llx..0x%llx desc 0x%llx not usable\n", pa, pa_end, dpa);
++		return;
++	}
++	/* Verify: 1 MiB by PIO (8 x 128 KiB), then the same 1 MiB in one ADMA2 read. */
++	uint64_t pio_sum[8];
++	for (int i = 0; i < 8 && !e; i++) {
++		e = emmc_read(ge.first_sector + (uint64_t)i * PIO_BLOCKS, PIO_BLOCKS, emmc_buf);
++		pio_sum[i] = emmc_sum(emmc_buf, PIO_BLOCKS * SECTOR);
++	}
++	if (e) {
++		printf("GINKGO EMMC: DMA OFF: PIO reference read failed (%d)\n", e);
++		return;
++	}
++	bzero(emmc_buf, sizeof(emmc_buf));
++	emmc_dma = true;
++	emmc_max_blocks = MAX_BLOCKS;
++	e = emmc_read(ge.first_sector, MAX_BLOCKS, emmc_buf);
++	unsigned same = 0;
++	for (int i = 0; i < 8; i++) {
++		same += emmc_sum(emmc_buf + i * PIO_BLOCKS * SECTOR, PIO_BLOCKS * SECTOR) == pio_sum[i];
++	}
++	if (e || same != 8) {
++		emmc_dma = false;
++		emmc_max_blocks = PIO_BLOCKS;
++		printf("GINKGO EMMC: DMA OFF: ADMA2 read %d, %u/8 chunks match PIO\n", e, same);
++		return;
++	}
++	printf("GINKGO EMMC: DMA ON: ADMA2 1 MiB matches PIO (buf pa 0x%llx)\n", pa);
++	if (bench) {
++		uint32_t kbs = emmc_bench(32, &e);
++		printf("GINKGO EMMC: BENCH DMA 32 MiB: %u kB/s (%d)\n", kbs, e);
++	}
 +}
 +
 +static int
@@ -803,6 +958,9 @@ index 0000000..ba9dfc0
 +	int error = ginkgo_emmc_probe();
 +	if (!error) {
 +		error = emmc_gpt(want, false);
++	}
++	if (!error) {
++		emmc_speed_setup();
 +	}
 +	lck_mtx_unlock(&ginkgo_emmc_lock);
 +	if (error) {
@@ -1647,7 +1805,7 @@ index 0000000..c5577aa
 +}
 +#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
-index a148608..cfa6abe 100644
+index a148608..33beed6 100644
 --- a/bsd/dev/sweet_keys.c
 +++ b/bsd/dev/sweet_keys.c
 @@ -17,11 +17,27 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -1715,6 +1873,57 @@ index a148608..cfa6abe 100644
  		keys_gpio_apid = KEYS_NO_APID;
  	}
  	if (!pok && !gok) {
+@@ -179,4 +195,50 @@ sweet_keys_init(void)
+ 		printf("SWEET KEYS: kernel_thread_start failed %d\n", kr);
+ 	}
+ }
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++/*
++ * PM6125 RTC (qcom,qpnp-rtc, rtc_rw @ 0x6000, SID 0 -> PPID 0x060):
++ * RTC_RDATA0..3 at 0x48..0x4b, seconds, LSB first, read-only here
++ * (qcom,qpnp-rtc-write = 0: Android keeps a wall-clock offset itself).
++ * Read twice to catch a carry between byte reads.
++ */
++uint32_t ginkgo_rtc_seconds(bool *ok);
++uint32_t
++ginkgo_rtc_seconds(bool *ok)
++{
++	*ok = false;
++	if (!keys_core) {
++		keys_core = ml_io_map(KEYS_CORE_PA, 0x2000);
++		keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
++		keys_obs = ml_io_map(KEYS_OBS_PA, 0x10000);
++		if (!keys_core || !keys_cnfg || !keys_obs) {
++			return 0;
++		}
++	}
++	uint32_t count = keys_rd(keys_core, 4) & 0x7ffu;
++	if (count == 0 || count > 512) {
++		return 0;
++	}
++	static uint16_t rtc_apid = KEYS_NO_APID;
++	if (rtc_apid == KEYS_NO_APID) {
++		rtc_apid = keys_find_apid(0x060, count);
++	}
++	for (int attempt = 0; attempt < 3; attempt++) {
++		uint8_t b[4], b0;
++		bool r = true;
++		for (int i = 0; i < 4; i++) {
++			r &= keys_read(rtc_apid, (uint16_t)(0x48 + i), &b[i]);
++		}
++		r &= keys_read(rtc_apid, 0x48, &b0);
++		if (!r) {
++			return 0;
++		}
++		if (b0 == b[0]) {
++			*ok = true;
++			return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
++		}
++	}
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_GINKGO */
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index bb2a2bf..45e99b1 100644
 --- a/bsd/kern/bsd_init.c
@@ -1852,6 +2061,50 @@ index 0000000..cd5f7d7
 +
 +options   CONFIG_RESLIDE_SHARED_CACHE		# <reslide_shared_cache>
 +options   CONFIG_KERNEL_TBI		# <kernel_tbi>
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 7a32a23..64ac849 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -390,10 +390,39 @@ IOPlatformExpert::sleepKernel(void)
+ #endif
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++extern "C" uint32_t ginkgo_rtc_seconds(bool *ok);
++#endif
++
+ long
+ IOPlatformExpert::getGMTTimeOfDay(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	/*
++	 * ginkgo has no Apple RTC. The PM6125 RTC counts seconds but Android
++	 * never sets it (it keeps an offset in /data), so it is only reported.
++	 * Wall-clock time comes from boot-arg ginkgo_epoch=<UTC seconds>, which
++	 * the host stamps into the payload right before `fastboot boot`, plus the
++	 * time since the kernel started.
++	 */
++	static bool logged;
++	uint64_t epoch = 0;
++	PE_parse_boot_argn("ginkgo_epoch", &epoch, sizeof(epoch));
++	uint64_t up_ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &up_ns);
++	if (!logged) {
++		bool ok;
++		uint32_t rtc = ginkgo_rtc_seconds(&ok);
++		IOLog("GINKGO TIME: PM6125 RTC %u (%s), ginkgo_epoch %llu, uptime %llu s\n",
++		    rtc, ok ? "ok" : "unreadable", epoch, up_ns / NSEC_PER_SEC);
++		logged = true;
++	}
++	return epoch ? (long)(epoch + up_ns / NSEC_PER_SEC) : 0;
++#else
+ 	return 0;
++#endif
+ }
+ 
+ void
 diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
 index d74c063..3297745 100644
 --- a/iokit/Kernel/IOStartIOKit.cpp
@@ -1983,10 +2236,58 @@ index 2545cf9..beef4f9 100644
  		return false;
  	}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..a84c0f6 100644
+index a62416c..55fa1b2 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -115,6 +115,7 @@ public:
+@@ -86,6 +86,47 @@ class IOMobileFramebuffer : public IOService {
+ 	OSDeclareDefaultStructors(IOMobileFramebuffer);
+ };
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++/*
++ * ginkgo: iOS renders red and blue swapped relative to the format ABL left
++ * in the MDP source pipe. Instead of swapping 4 bytes per pixel on every
++ * copy, swap the R and B components in the scanning pipe's SRC_UNPACK_PATTERN
++ * (bytes 1 and 2) and flush that pipe on every CTL (only the active path
++ * latches it). Boot-arg sweetfb_rbswap=1; one register per pipe, no copies.
++ */
++static void
++ginkgo_mdp_rbswap(uint64_t fb_pa)
++{
++	vm_offset_t mdp = ml_io_map(0x05e00000, 0x30000);
++	if (!mdp) {
++		IOLog("SWEET FB: rbswap: MDP map failed\n");
++		return;
++	}
++	static const uint32_t pipes[3] = { 0x5000, 0x25000, 0x27000 };
++	static const uint32_t flush_bit[3] = { 1u << 0, 1u << 11, 1u << 12 };
++	for (int i = 0; i < 3; i++) {
++		volatile uint32_t *p = (volatile uint32_t *)(mdp + pipes[i]);
++		uint32_t addr = p[0x14 / 4];
++		if (addr < fb_pa || addr >= fb_pa + 0xf00000) {
++			continue;
++		}
++		uint32_t fmt = p[0x30 / 4], unpack = p[0x34 / 4];
++		uint32_t sw = (unpack & 0xff0000ffu) | ((unpack >> 8) & 0xff00u) | ((unpack << 8) & 0xff0000u);
++		p[0x34 / 4] = sw;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		for (uint32_t c = 0; c < 6; c++) {
++			*(volatile uint32_t *)(mdp + 0x2000 + 0x200 * c + 0x18) = flush_bit[i];
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		IOLog("SWEET FB: rbswap: pipe %d src 0x%x fmt 0x%x unpack 0x%x -> 0x%x (now 0x%x)\n",
++		    i, addr, fmt, unpack, sw, p[0x34 / 4]);
++		return;
++	}
++	IOLog("SWEET FB: rbswap: no MDP pipe scans 0x%llx\n", fb_pa);
++}
++#endif
++
+ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+ 
+ class IOMobileFramebufferUserClient;
+@@ -115,6 +156,7 @@ public:
  	bool          fDirty;
  	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
  	bool          fPowerOff;      /* RequestPowerChange(0) */
@@ -1994,7 +2295,7 @@ index a62416c..a84c0f6 100644
  	uint32_t      fFadeStep;      /* fade-out steps done while off */
  
  	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-@@ -168,6 +169,14 @@ AppleCLCD::start(IOService *provider)
+@@ -168,6 +210,14 @@ AppleCLCD::start(IOService *provider)
  	}
  	int native = 0;
  	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -2009,7 +2310,23 @@ index a62416c..a84c0f6 100644
  	fLogicalW = fWidth;
  	fLogicalH = fHeight;
  	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
-@@ -535,6 +544,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -176,6 +226,15 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	{
++		int rbswap = 0;
++		PE_parse_boot_argn("sweetfb_rbswap", &rbswap, sizeof(rbswap));
++		if (rbswap) {
++			ginkgo_mdp_rbswap(fPhys);
++		}
++	}
++#endif
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -535,6 +594,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
