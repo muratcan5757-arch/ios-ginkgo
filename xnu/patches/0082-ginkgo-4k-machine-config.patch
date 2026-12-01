@@ -11,6 +11,22 @@ index f2d8bf8..59e8af7 100644
  SWEET_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/sweet_libpthread
  SWEET_PTHREAD_INC = -I$(SWEET_PTHREAD_ROOT) -I$(SWEET_PTHREAD_ROOT)/private -I$(SWEET_PTHREAD_ROOT)/include
  sweet_pthread_init.o_INCFLAGS = $(SWEET_PTHREAD_INC)
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bb2a2bf..45e99b1 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -492,7 +492,10 @@ bsd_init(void)
+ 
+ #define DEBUG_BSDINIT 0
+ 
+-#if DEBUG_BSDINIT
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++/* ginkgo bring-up: show every bsd_init step on the framebuffer console. */
++#define bsd_init_kprintf(x, ...) printf("bsd_init: " x, ## __VA_ARGS__)
++#elif DEBUG_BSDINIT
+ #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
+ #else
+ #define bsd_init_kprintf(x, ...)
 diff --git a/config/MASTER.arm64.ginkgo b/config/MASTER.arm64.ginkgo
 new file mode 100644
 index 0000000..cd5f7d7
@@ -133,7 +149,7 @@ index 0000000..cd5f7d7
 +options   CONFIG_RESLIDE_SHARED_CACHE		# <reslide_shared_cache>
 +options   CONFIG_KERNEL_TBI		# <kernel_tbi>
 diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
-index d74c063..b6a7e34 100644
+index d74c063..3297745 100644
 --- a/iokit/Kernel/IOStartIOKit.cpp
 +++ b/iokit/Kernel/IOStartIOKit.cpp
 @@ -69,6 +69,11 @@ SECURITY_READ_ONLY_LATE(static IOPlatformExpertDevice*) gRootNub;
@@ -190,6 +206,47 @@ index d74c063..b6a7e34 100644
  	clock_initialize_calendar();
  }
  
+@@ -177,9 +210,40 @@ ConfigureIOKit(void)
+ 	gRootNub->configureDefaults();
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++/*
++ * ginkgo bring-up heartbeat: a thread that IOSleep()s 5 s at a time. Its
++ * lines prove timed waits, the timer IRQ and thread switching work while the
++ * boot thread is stuck somewhere else.
++ */
++extern "C" kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern "C" void thread_deallocate(thread_t);
++static void
++ginkgo_heartbeat(void *arg __unused, wait_result_t wr __unused)
++{
++	extern volatile uint32_t ginkgo_irq_vtimer, ginkgo_irq_other,
++	    ginkgo_irq_spurious, ginkgo_irq_last;
++	for (uint32_t n = 1;; n++) {
++		IOSleep(5000);
++		IOLog("GINKGO HEARTBEAT %u: abs=%llu irq vtimer=%u other=%u spurious=%u last=%u\n",
++		    n, mach_absolute_time(), ginkgo_irq_vtimer, ginkgo_irq_other,
++		    ginkgo_irq_spurious, ginkgo_irq_last);
++	}
++}
++#endif
++
+ void
+ StartIOKitMatching(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	{
++		thread_t hb;
++		if (kernel_thread_start(ginkgo_heartbeat, NULL, &hb) == KERN_SUCCESS) {
++			thread_deallocate(hb);
++			IOLog("GINKGO HEARTBEAT: started (every 5 s)\n");
++		}
++	}
++#endif
+ 	SOCD_TRACE_XNU(START_IOKIT);
+ 	assert(gRootNub != NULL);
+ 	bool ok = gRootNub->startIOServiceMatching();
 diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
 index aca295c..5ff1de3 100644
 --- a/libkern/conf/Makefile.template
@@ -519,6 +576,23 @@ index 6928957..dc7699a 100644
  #define EARLY_SCALE 2u
  #define EARLY_CELL_W (8u * EARLY_SCALE)
  #define EARLY_CELL_H (16u * EARLY_SCALE)
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index bec97fb..0898a7d 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -223,7 +223,12 @@ kernel_bootstrap_log(const char *message)
+ {
+ 	if ((startup_debug & STARTUP_DEBUG_VERBOSE) &&
+ 	    startup_phase >= STARTUP_SUB_KPRINTF) {
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++		/* ginkgo bring-up (boot-arg startup_debug=1): on the fb console */
++		printf("kernel_bootstrap: %s\n", message);
++#else
+ 		kprintf("kernel_bootstrap: %s\n", message);
++#endif
+ 	}
+ 	kernel_debug_string_early(message);
+ }
 diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
 index 182b44a..6480586 100644
 --- a/osfmk/kern/zalloc.c
