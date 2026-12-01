@@ -421,7 +421,7 @@ static void show_panel_args(uint64_t dtb)
 	if (!shown)
 		con_str("PANEL", "no dsi/panel word in bootargs");
 	con_skip();
-#ifdef SPITEST
+#if defined(SPITEST) || defined(MDPTEST)
 	delay_ms(3000);
 #else
 	delay_ms(15000);
@@ -450,6 +450,12 @@ void shim_main(uint64_t dtb)
 
 	show_panel_args(dtb);
 
+#ifdef MDPTEST
+	stage = "mdptest";
+	extern void mdp_test(void);
+	mdp_test();
+	reset(40);
+#endif
 #ifdef SPITEST
 	/* Touch SPI bring-up experiment, then straight back to fastboot. */
 	stage = "spitest";
