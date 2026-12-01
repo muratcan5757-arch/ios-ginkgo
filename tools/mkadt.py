@@ -3,7 +3,7 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
-       mkadt.py OUT.adt --board ginkgo [--dump]   (Redmi Note 8, ginkgo/HARDWARE.md)
+       mkadt.py OUT.adt --board ginkgo [--touch-fw novatek_ts_tianma_fw.bin] [--dump]   (Redmi Note 8)
 """
 import hashlib, os, struct, sys
 
@@ -89,7 +89,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, board='sweet'):
+def build(seed=None, qemu=False, highmem=False, board='sweet', touch_fw=None):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     board='ginkgo': Redmi Note 8 values (4K-page GINKGO kernel)."""
     ginkgo = board == 'ginkgo'
@@ -288,6 +288,14 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
         ('reg', u64(0x04744000, 0x1000)),
     ])
     storage = [] if qemu else ([emmc] if ginkgo else [ufs])
+    # ginkgo: bsd/dev/ginkgo_touch.c downloads this Novatek NT36672A firmware
+    # (novatek_ts_tianma_fw.bin from the stock vendor image; not in git).
+    if ginkgo and touch_fw:
+        storage.append(node('ginkgo-touch', [
+            ph(),
+            ('compatible', cstr('novatek,NVT-ts-spi')),
+            ('firmware', open(touch_fw, 'rb').read()),
+        ]))
     # ginkgo keeps 'xiaomi,sweet' too: the GINKGO kernel reuses SweetPlatformExpert.
     board_compat = (cstr(GINKGO['compatible'][0]) + cstr('xiaomi,sweet') + cstr(GINKGO['compatible'][1])
                     if ginkgo else cstr('xiaomi,sweet') + cstr('qcom,sm7150'))
@@ -306,7 +314,9 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
 if __name__ == '__main__':
     board = sys.argv[sys.argv.index('--board') + 1] if '--board' in sys.argv else 'sweet'
     assert board in ('sweet', 'ginkgo'), board
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board)
+    touch_fw = sys.argv[sys.argv.index('--touch-fw') + 1] if '--touch-fw' in sys.argv else None
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board,
+                 touch_fw=touch_fw)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

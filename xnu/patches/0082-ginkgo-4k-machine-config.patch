@@ -12,23 +12,24 @@ index f2d8bf8..59e8af7 100644
  SWEET_PTHREAD_INC = -I$(SWEET_PTHREAD_ROOT) -I$(SWEET_PTHREAD_ROOT)/private -I$(SWEET_PTHREAD_ROOT)/include
  sweet_pthread_init.o_INCFLAGS = $(SWEET_PTHREAD_INC)
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 6630131..9679c86 100644
+index 6630131..9e36519 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+@@ -105,6 +105,8 @@ bsd/dev/random/randomdev.c		standard
  
  bsd/dev/memdev.c			standard
  bsd/dev/sweet_ufs.c			standard
 +bsd/dev/ginkgo_emmc.c			standard
++bsd/dev/ginkgo_touch.c			standard
  bsd/dev/sweet_sample.c			standard
  bsd/dev/sweet_keys.c			standard
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/ginkgo_emmc.c b/bsd/dev/ginkgo_emmc.c
 new file mode 100644
-index 0000000..feddb15
+index 0000000..ba9dfc0
 --- /dev/null
 +++ b/bsd/dev/ginkgo_emmc.c
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,818 @@
 +/*
 + * GINKGO internal eMMC root device (Redmi Note 8, SM6125 sdhc_1 @ 0x4744000,
 + * "qcom,sdhci-msm-v5", 8-bit eMMC).
@@ -827,7 +828,9 @@ index 0000000..feddb15
 +	    ge.writable ? "read-write" : "read-only");
 +	/* Input drivers, as sweet_ufs.c starts them once its root is known. */
 +	extern void sweet_keys_init(void);
++	extern void ginkgo_touch_init(void);
 +	sweet_keys_init();
++	ginkgo_touch_init();
 +	return 0;
 +}
 +
@@ -843,6 +846,730 @@ index 0000000..feddb15
 +	}
 +	*dev = ge.bdev;
 +	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_GINKGO */
+diff --git a/bsd/dev/ginkgo_touch.c b/bsd/dev/ginkgo_touch.c
+new file mode 100644
+index 0000000..177497e
+--- /dev/null
++++ b/bsd/dev/ginkgo_touch.c
+@@ -0,0 +1,718 @@
++/*
++ * GINKGO touchscreen: Novatek NT36672A on SPI (Redmi Note 8, tianma panel).
++ *
++ * Hardware (live FDT, ginkgo-trinket-touchscreen.dtsi):
++ *   QUPv3 wrapper 0 SE2 "spi@4a88000" (GENI, SPI firmware loaded by TZ),
++ *   pins GPIO6-9 function qup02, touch on CS0, SPI mode 0, spi-cs-high,
++ *   TP_RST GPIO87 (held high, never pulsed: TDDI), IRQ GPIO88 (polled instead).
++ *   GCC 0x1400000: QUP wrap0 clocks are votes in APCS_CLOCK_BRANCH_ENA_VOTE
++ *   (0x7900c: m_ahb 6, s_ahb 7, core 8, core_2x 9, s2 12); S2 RCG 0x1f3a8.
++ *
++ * The NT36672A here is flashless: like Android (nt36xxx_spi), the firmware
++ * (novatek_ts_tianma_fw.bin from the stock vendor image, put into the ADT
++ * by tools/mkadt.py as /ginkgo-touch "firmware") is downloaded into its SRAM
++ * every boot with the hardware-CRC flow. Then the 65-byte event buffer at
++ * 0x21C00 is polled every 10 ms and fingers go to SweetHIDTouch
++ * (sweet_hid_touch, panel pixels 1080x2340).
++ *
++ * MMIO writes: one GCC vote register (OR), the S2 RCG (XO / 1, as sweet does
++ * for its SE7), TLMM config/io of GPIO6-9 and GPIO87, and the SE2 registers.
++ * Boot-args: ginkgotouch=0 disables, ginkgotouch_cs=0 selects an active-low
++ * chip select, ginkgotouch_div=N sets the SPI clock divider (19.2 MHz / N).
++ */
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++void ginkgo_touch_init(void);
++
++#define GCC_PA                  0x01400000u
++#define GCC_SIZE                0x80000u
++#define GCC_VOTE                0x7900cu
++#define GCC_VOTE_BITS           ((1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 12))
++#define GCC_S2_RCG              0x1f3a8u        /* CMD; CFG +4; CMD_DFSR +0x14 */
++static const uint32_t gcc_halt[] = { 0x1f004, 0x1f008, 0x1f00c, 0x1f014, 0x1f3a4 };
++
++#define TLMM_WEST_PA            0x00500000u
++#define TLMM_SIZE               0x60000u
++#define GPIO_CFG(n)             ((uint32_t)(n) * 0x1000u)
++#define GPIO_IO(n)              (GPIO_CFG(n) + 4u)
++#define GPIO_RESET              87u
++
++#define SE_PA                   0x04a88000u
++#define SE_SIZE                 0x4000u
++/* GENI common */
++#define GENI_FORCE_DEFAULT      0x020u
++#define GENI_OUTPUT_CTRL        0x024u
++#define GENI_CGC_CTRL           0x028u
++#define SE_GENI_STATUS          0x040u
++#define GENI_SER_M_CLK_CFG      0x048u
++#define GENI_SER_S_CLK_CFG      0x04cu
++#define GENI_IF_DISABLE_RO      0x064u
++#define GENI_FW_REVISION_RO     0x068u
++#define SE_GENI_CLK_SEL         0x07cu
++#define SE_GENI_BYTE_GRAN       0x254u
++#define SE_GENI_DMA_MODE_EN     0x258u
++#define SE_GENI_TX_PACKING_CFG0 0x260u
++#define SE_GENI_TX_PACKING_CFG1 0x264u
++#define SE_GENI_RX_PACKING_CFG0 0x284u
++#define SE_GENI_RX_PACKING_CFG1 0x288u
++#define SE_GENI_M_CMD0          0x600u
++#define SE_GENI_M_CMD_CTRL      0x604u
++#define SE_GENI_M_IRQ_STATUS    0x610u
++#define SE_GENI_M_IRQ_EN        0x614u
++#define SE_GENI_M_IRQ_CLEAR     0x618u
++#define SE_GENI_S_IRQ_EN        0x644u
++#define SE_GENI_S_IRQ_CLEAR     0x648u
++#define SE_GENI_TX_FIFOn        0x700u
++#define SE_GENI_RX_FIFOn        0x780u
++#define SE_GENI_TX_FIFO_STATUS  0x800u
++#define SE_GENI_RX_FIFO_STATUS  0x804u
++#define SE_GENI_TX_WATERMARK    0x80cu
++#define SE_GENI_RX_WATERMARK    0x810u
++#define SE_GENI_RX_RFR_WM       0x814u
++#define SE_GSI_EVENT_EN         0xe18u
++#define SE_IRQ_EN               0xe1cu
++#define SE_HW_PARAM_0           0xe24u
++#define SE_HW_PARAM_1           0xe28u
++#define SE_DMA_GENERAL_CFG      0xe30u
++/* SPI */
++#define SE_SPI_CPHA             0x224u
++#define SE_SPI_LOOPBACK         0x22cu
++#define SE_SPI_CPOL             0x230u
++#define SE_SPI_DEMUX_OUTPUT_INV 0x24cu
++#define SE_SPI_DEMUX_SEL        0x250u
++#define SE_SPI_TRANS_CFG        0x25cu
++#define SE_SPI_WORD_LEN         0x268u
++#define SE_SPI_TX_TRANS_LEN     0x26cu
++#define SE_SPI_RX_TRANS_LEN     0x270u
++#define SE_SPI_PRE_POST_DLY     0x274u
++#define SE_SPI_DELAY_COUNTERS   0x278u
++
++#define SPI_TX_ONLY             1u
++#define SPI_RX_ONLY             2u
++#define SPI_TX_RX               7u
++#define M_CMD_DONE              (1u << 0)
++#define M_ERRORS                (0x3eu)         /* overrun, illegal, failure, cancel, abort */
++#define M_RX_WM                 (1u << 26)
++#define M_RX_LAST               (1u << 27)
++#define M_TX_WM                 (1u << 30)
++#define PACK0                   0x0007f8feu     /* 8-bit words, 4 per FIFO word, MSB first */
++#define PACK1                   0x000ffefeu
++
++/* Novatek NT36672A */
++#define NVT_SWRST_N8_ADDR       0x3F0FEu
++#define NVT_SPI_RD_FAST_ADDR    0x3F310u
++#define NVT_EVENT_BUF_ADDR      0x21C00u
++#define NVT_EVENT_HOST_CMD      0x50u
++#define NVT_EVENT_RESET_COMPLETE 0x60u
++#define NVT_EVENT_FWINFO        0x78u
++#define NVT_BOOT_RDY_ADDR       0x3F10Du
++#define NVT_ILM_LENGTH_ADDR     0x3F118u
++#define NVT_DLM_LENGTH_ADDR     0x3F130u
++#define NVT_ILM_DES_ADDR        0x3F128u
++#define NVT_DLM_DES_ADDR        0x3F12Cu
++#define NVT_G_ILM_CHECKSUM_ADDR 0x3F100u
++#define NVT_G_DLM_CHECKSUM_ADDR 0x3F104u
++#define NVT_BLD_CRC_EN_ADDR     0x3F30Eu
++#define NVT_TRANSFER_LEN        (63u * 1024u)
++#define NVT_POINT_LEN           65u
++#define NVT_MAX_FINGERS         10u
++#define NVT_PANEL_W             1080
++#define NVT_PANEL_H             2340
++
++static struct {
++	vm_offset_t gcc, tlmm, se;
++	uint32_t tx_depth, rx_depth;    /* FIFO words */
++	const uint8_t *fw;
++	uint32_t fw_size;
++	bool down[NVT_MAX_FINGERS];
++	int x[NVT_MAX_FINGERS], y[NVT_MAX_FINGERS];
++	bool started;
++} gt;
++
++static uint8_t gt_buf[NVT_TRANSFER_LEN + 8];
++static uint8_t gt_rbuf[NVT_TRANSFER_LEN + 8];
++static int gt_sleep_chan;
++
++static inline uint32_t
++rd(vm_offset_t b, uint32_t o)
++{
++	return *(volatile uint32_t *)(b + o);
++}
++
++static inline void
++wr(vm_offset_t b, uint32_t o, uint32_t v)
++{
++	*(volatile uint32_t *)(b + o) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++gt_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&gt_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++wait_clear(vm_offset_t b, uint32_t o, uint32_t mask, unsigned us)
++{
++	for (unsigned i = 0; i < us; i++) {
++		if (!(rd(b, o) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++/* ---- clocks, pins ---- */
++
++static bool
++gt_clocks(void)
++{
++	wr(gt.gcc, GCC_VOTE, rd(gt.gcc, GCC_VOTE) | GCC_VOTE_BITS);
++	uint32_t cmd = rd(gt.gcc, GCC_S2_RCG), cfg = rd(gt.gcc, GCC_S2_RCG + 4u);
++	uint32_t dfs = rd(gt.gcc, GCC_S2_RCG + 0x14u);
++	printf("GINKGO TOUCH: gcc vote 0x%x, s2 rcg cmd 0x%x cfg 0x%x dfs 0x%x\n",
++	    rd(gt.gcc, GCC_VOTE), cmd, cfg, dfs);
++	if (!(dfs & 1u)) {
++		/* XO (19.2 MHz) parent, divider 1: no PLL or voltage change. */
++		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
++		wr(gt.gcc, GCC_S2_RCG + 4u, cfg);
++		wr(gt.gcc, GCC_S2_RCG, rd(gt.gcc, GCC_S2_RCG) | 1u);
++		if (!wait_clear(gt.gcc, GCC_S2_RCG, 1u, 5000)) {
++			printf("GINKGO TOUCH: S2 RCG update timeout\n");
++			return false;
++		}
++	} else {
++		printf("GINKGO TOUCH: S2 RCG in DFS mode, level 0 cfg 0x%x\n", rd(gt.gcc, GCC_S2_RCG + 0x1cu));
++	}
++	for (unsigned i = 0; i < sizeof(gcc_halt) / sizeof(gcc_halt[0]); i++) {
++		if (!wait_clear(gt.gcc, gcc_halt[i], 1u << 31, 5000)) {
++			printf("GINKGO TOUCH: GCC branch 0x%x still off (0x%x)\n", gcc_halt[i],
++			    rd(gt.gcc, gcc_halt[i]));
++			return false;
++		}
++	}
++	return true;
++}
++
++/* TLMM: [1:0] pull, [5:2] function, [8:6] drive (2*(n+1) mA), [9] output enable */
++static void
++gt_gpio(unsigned pin, unsigned func, unsigned pull, unsigned drv, bool out, bool high)
++{
++	if (out) {
++		wr(gt.tlmm, GPIO_IO(pin), (rd(gt.tlmm, GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++	}
++	uint32_t cfg = rd(gt.tlmm, GPIO_CFG(pin)) & ~0x3ffu;
++	cfg |= (func << 2) | pull | (drv << 6) | (out ? 0x200u : 0u);
++	wr(gt.tlmm, GPIO_CFG(pin), cfg);
++}
++
++/* ---- GENI SPI (FIFO mode, polled) ---- */
++
++static bool
++gt_spi_init(void)
++{
++	uint32_t fw = rd(gt.se, GENI_FW_REVISION_RO);
++	uint32_t p0 = rd(gt.se, SE_HW_PARAM_0), p1 = rd(gt.se, SE_HW_PARAM_1);
++	gt.tx_depth = (p0 >> 16) & 0x3fu;
++	gt.rx_depth = (p1 >> 16) & 0x3fu;
++	printf("GINKGO TOUCH: se2 fw 0x%x proto %u status 0x%x if_disable %u fifo tx %u rx %u (width %u/%u)\n",
++	    fw, (fw >> 8) & 0xffu, rd(gt.se, SE_GENI_STATUS), rd(gt.se, GENI_IF_DISABLE_RO) & 1u,
++	    gt.tx_depth, gt.rx_depth, (p0 >> 24) & 0x3fu, (p1 >> 24) & 0x3fu);
++	if (((fw >> 8) & 0xffu) != 2u || (rd(gt.se, GENI_IF_DISABLE_RO) & 1u) ||
++	    gt.tx_depth < 2 || gt.rx_depth < 2 || ((p0 >> 24) & 0x3fu) != 32u) {
++		printf("GINKGO TOUCH: SE2 is not a usable SPI engine (need TZ-loaded SPI fw, 32-bit FIFO)\n");
++		return false;
++	}
++	uint32_t cs_high = 1, div = 3;  /* 19.2 MHz / 3 = 6.4 MHz (DT max 8 MHz) */
++	PE_parse_boot_argn("ginkgotouch_cs", &cs_high, sizeof(cs_high));
++	PE_parse_boot_argn("ginkgotouch_div", &div, sizeof(div));
++	if (div < 1 || div > 0xfff) {
++		div = 3;
++	}
++
++	wr(gt.se, SE_GSI_EVENT_EN, 0);
++	wr(gt.se, SE_IRQ_EN, 0);                /* no external IRQ: poll local status */
++	wr(gt.se, SE_GENI_S_IRQ_EN, 0);
++	wr(gt.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++	wr(gt.se, SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
++	wr(gt.se, SE_GENI_DMA_MODE_EN, 0);
++	wr(gt.se, GENI_CGC_CTRL, rd(gt.se, GENI_CGC_CTRL) | 0x7fu);
++	wr(gt.se, SE_DMA_GENERAL_CFG, rd(gt.se, SE_DMA_GENERAL_CFG) | 0x0fu);
++	wr(gt.se, GENI_OUTPUT_CTRL, 0x7f);
++	wr(gt.se, GENI_FORCE_DEFAULT, 1);
++	wr(gt.se, SE_GENI_CLK_SEL, 0);
++	wr(gt.se, GENI_SER_M_CLK_CFG, (div << 4) | 1u);
++	wr(gt.se, GENI_SER_S_CLK_CFG, (div << 4) | 1u);
++	wr(gt.se, SE_SPI_LOOPBACK, 0);
++	wr(gt.se, SE_SPI_CPHA, 0);
++	wr(gt.se, SE_SPI_CPOL, 0);
++	wr(gt.se, SE_SPI_DEMUX_SEL, 0);
++	wr(gt.se, SE_SPI_DEMUX_OUTPUT_INV, cs_high ? 1u : 0u);
++	wr(gt.se, SE_SPI_TRANS_CFG, 0);         /* keep CS asserted for the whole transfer */
++	wr(gt.se, SE_SPI_WORD_LEN, 8u - 4u);
++	wr(gt.se, SE_SPI_PRE_POST_DLY, 0);
++	wr(gt.se, SE_SPI_DELAY_COUNTERS, 0);
++	wr(gt.se, SE_GENI_BYTE_GRAN, 0);
++	wr(gt.se, SE_GENI_TX_PACKING_CFG0, PACK0);
++	wr(gt.se, SE_GENI_TX_PACKING_CFG1, PACK1);
++	wr(gt.se, SE_GENI_RX_PACKING_CFG0, PACK0);
++	wr(gt.se, SE_GENI_RX_PACKING_CFG1, PACK1);
++	wr(gt.se, SE_GENI_TX_WATERMARK, 0);
++	wr(gt.se, SE_GENI_RX_WATERMARK, 0);
++	wr(gt.se, SE_GENI_RX_RFR_WM, gt.rx_depth - 2u);
++	wr(gt.se, SE_GENI_M_IRQ_EN, M_CMD_DONE | M_ERRORS | M_RX_WM | M_RX_LAST | M_TX_WM);
++	printf("GINKGO TOUCH: SPI mode 0, %u Hz, cs %s, packing 0x%x/0x%x\n",
++	    19200000u / div, cs_high ? "active-high" : "active-low",
++	    rd(gt.se, SE_GENI_TX_PACKING_CFG0), rd(gt.se, SE_GENI_TX_PACKING_CFG1));
++	return true;
++}
++
++static void
++gt_spi_abort(void)
++{
++	wr(gt.se, SE_GENI_M_CMD_CTRL, 2u);      /* abort */
++	(void)wait_clear(gt.se, SE_GENI_STATUS, 1u, 5000);
++	for (unsigned i = 0; i < 64 && (rd(gt.se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu); i++) {
++		(void)rd(gt.se, SE_GENI_RX_FIFOn);
++	}
++	wr(gt.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++}
++
++/* One full-duplex transfer of len bytes (tx and/or rx may be NULL). */
++static int
++gt_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	if (!len || len > sizeof(gt_buf)) {
++		return EINVAL;
++	}
++	if (!wait_clear(gt.se, SE_GENI_STATUS, 1u, 10000)) {
++		printf("GINKGO TOUCH: SE busy before transfer (status 0x%x)\n", rd(gt.se, SE_GENI_STATUS));
++		gt_spi_abort();
++		return EBUSY;
++	}
++	wr(gt.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++	uint32_t op = tx && rx ? SPI_TX_RX : (tx ? SPI_TX_ONLY : SPI_RX_ONLY);
++	if (tx) {
++		wr(gt.se, SE_SPI_TX_TRANS_LEN, len);
++	}
++	if (rx) {
++		wr(gt.se, SE_SPI_RX_TRANS_LEN, len);
++	}
++	wr(gt.se, SE_GENI_M_CMD0, op << 27);
++
++	uint32_t sent = 0, got = 0;
++	uint64_t deadline;
++	nanoseconds_to_deadline(2 * NSEC_PER_SEC, &deadline);
++	for (;;) {
++		uint32_t irq = rd(gt.se, SE_GENI_M_IRQ_STATUS);
++		if (irq & M_ERRORS) {
++			printf("GINKGO TOUCH: SPI error irq 0x%x (sent %u got %u of %u)\n", irq, sent, got, len);
++			gt_spi_abort();
++			return EIO;
++		}
++		if (tx && sent < len) {
++			uint32_t used = rd(gt.se, SE_GENI_TX_FIFO_STATUS) & 0xfffffffu;
++			while (used < gt.tx_depth && sent < len) {
++				uint32_t w = 0;
++				for (unsigned j = 0; j < 4 && sent < len; j++) {
++					w |= (uint32_t)tx[sent++] << (8u * j);
++				}
++				wr(gt.se, SE_GENI_TX_FIFOn, w);
++				used++;
++			}
++		}
++		if (rx) {
++			uint32_t wc = rd(gt.se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu;
++			while (wc--) {
++				uint32_t w = rd(gt.se, SE_GENI_RX_FIFOn);
++				for (unsigned j = 0; j < 4 && got < len; j++) {
++					rx[got++] = (uint8_t)(w >> (8u * j));
++				}
++			}
++		}
++		if ((irq & M_CMD_DONE) && (!rx || got >= len)) {
++			wr(gt.se, SE_GENI_M_IRQ_CLEAR, irq);
++			return 0;
++		}
++		wr(gt.se, SE_GENI_M_IRQ_CLEAR, irq & (M_RX_WM | M_RX_LAST | M_TX_WM));
++		if (mach_absolute_time() > deadline) {
++			printf("GINKGO TOUCH: SPI timeout irq 0x%x status 0x%x (sent %u got %u of %u)\n",
++			    irq, rd(gt.se, SE_GENI_STATUS), sent, got, len);
++			gt_spi_abort();
++			return ETIMEDOUT;
++		}
++	}
++}
++
++/* ---- Novatek SPI protocol (nt36xxx_spi) ---- */
++
++/* buf[0] = register offset (bit7 = write); payload buf[1..len-1]. */
++static int
++nvt_write(uint8_t *buf, uint32_t len)
++{
++	buf[0] |= 0x80u;
++	return gt_spi_xfer(buf, NULL, len);
++}
++
++/* Reads len-1 bytes from offset buf[0] into buf[1..]; one dummy byte. */
++static int
++nvt_read(uint8_t *buf, uint32_t len)
++{
++	gt_buf[0] = buf[0] & 0x7fu;
++	bzero(gt_buf + 1, len);
++	int e = gt_spi_xfer(gt_buf, gt_rbuf, len + 1);
++	if (!e) {
++		memcpy(buf + 1, gt_rbuf + 2, len - 1);
++	}
++	return e;
++}
++
++static int
++nvt_set_page(uint32_t addr)
++{
++	uint8_t b[3] = { 0xff, (uint8_t)(addr >> 15), (uint8_t)(addr >> 7) };
++	return nvt_write(b, 3);
++}
++
++static int
++nvt_write_addr(uint32_t addr, uint8_t data)
++{
++	int e = nvt_set_page(addr);
++	uint8_t b[2] = { (uint8_t)(addr & 0x7f), data };
++	return e ? e : nvt_write(b, 2);
++}
++
++static void
++nvt_bootloader_reset(void)
++{
++	(void)nvt_write_addr(NVT_SWRST_N8_ADDR, 0x69);
++	delay(5000);
++	(void)nvt_write_addr(NVT_SPI_RD_FAST_ADDR, 0x00);
++}
++
++static int
++nvt_check_chip(void)
++{
++	for (int retry = 0; retry < 5; retry++) {
++		nvt_bootloader_reset();
++		uint8_t b[8] = { 0x4e };
++		nvt_set_page(0x1F600);
++		int e = nvt_read(b, 7);
++		printf("GINKGO TOUCH: chip id %02x %02x %02x %02x %02x %02x (%d)\n",
++		    b[1], b[2], b[3], b[4], b[5], b[6], e);
++		/* NT36672A trim ids: xx ff ff 72|82|25 66|65 03 */
++		if (!e && b[6] == 0x03 && (b[5] == 0x66 || b[5] == 0x65)) {
++			return 0;
++		}
++		gt_sleep_ms(10);
++	}
++	return ENODEV;
++}
++
++static uint32_t
++le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++struct nvt_part {
++	uint32_t bin, sram, size, crc;
++};
++static struct nvt_part parts[32];
++static uint32_t nparts;
++
++/* nvt_bin_header_parser with hw_crc = 1 */
++static int
++nvt_parse_bin(void)
++{
++	const uint8_t *f = gt.fw;
++	uint32_t end = le32(f), info = 0;
++	for (uint32_t pos = 0x30; pos < end; pos += 0x10) {
++		info++;
++	}
++	uint32_t ovly = (f[0x28] & 0x10) ? (f[0x28] & 0x0f) : 0;
++	nparts = 2 + ovly + info;
++	if (nparts > sizeof(parts) / sizeof(parts[0])) {
++		return EINVAL;
++	}
++	for (uint32_t i = 0; i < nparts; i++) {
++		uint32_t pos;
++		if (i < 2) {
++			parts[i].bin = le32(&f[i * 12]);
++			parts[i].sram = le32(&f[4 + i * 12]);
++			parts[i].size = le32(&f[8 + i * 12]);
++			parts[i].crc = le32(&f[0x18 + i * 4]);
++		} else {
++			pos = (i < 2 + info) ? 0x30 + 0x10 * (i - 2) : parts[1].bin + 0x10 * (i - 2 - info);
++			if (pos + 16 > gt.fw_size) {
++				return EINVAL;
++			}
++			parts[i].sram = le32(&f[pos]);
++			parts[i].size = le32(&f[pos + 4]);
++			parts[i].bin = le32(&f[pos + 8]);
++			parts[i].crc = le32(&f[pos + 12]);
++		}
++		if (parts[i].bin + parts[i].size > gt.fw_size) {
++			printf("GINKGO TOUCH: fw part %u out of range\n", i);
++			return EINVAL;
++		}
++	}
++	printf("GINKGO TOUCH: fw %u bytes, %u partitions (info %u, overlay %u), ILM 0x%x+0x%x DLM 0x%x+0x%x\n",
++	    gt.fw_size, nparts, info, ovly, parts[0].sram, parts[0].size, parts[1].sram, parts[1].size);
++	return 0;
++}
++
++static int
++nvt_write_sram(uint32_t sram, uint32_t size, uint32_t bin)
++{
++	while (size) {
++		uint32_t len = MIN(size, NVT_TRANSFER_LEN);
++		int e = nvt_set_page(sram);
++		if (e) {
++			return e;
++		}
++		gt_buf[0] = sram & 0x7f;
++		memcpy(gt_buf + 1, gt.fw + bin, MIN(len, gt.fw_size - bin));
++		e = nvt_write(gt_buf, len + 1);
++		if (e) {
++			return e;
++		}
++		sram += NVT_TRANSFER_LEN;
++		bin += NVT_TRANSFER_LEN;
++		size -= len;
++	}
++	return 0;
++}
++
++static void
++nvt_set_crc_bank(uint32_t des, uint32_t sram, uint32_t len_addr, uint32_t size,
++    uint32_t gsum, uint32_t crc)
++{
++	uint8_t b[5];
++	nvt_set_page(des);
++	b[0] = des & 0x7f; b[1] = (uint8_t)sram; b[2] = (uint8_t)(sram >> 8); b[3] = (uint8_t)(sram >> 16);
++	nvt_write(b, 4);
++	b[0] = len_addr & 0x7f; b[1] = (uint8_t)size; b[2] = (uint8_t)(size >> 8);
++	nvt_write(b, 3);                        /* hw_crc == 1: 2 length bytes */
++	b[0] = gsum & 0x7f; b[1] = (uint8_t)crc; b[2] = (uint8_t)(crc >> 8);
++	b[3] = (uint8_t)(crc >> 16); b[4] = (uint8_t)(crc >> 24);
++	nvt_write(b, 5);
++}
++
++static int
++nvt_reset_state(uint8_t want)
++{
++	for (int retry = 0; retry <= 10; retry++) {
++		nvt_set_page(NVT_EVENT_BUF_ADDR | NVT_EVENT_RESET_COMPLETE);
++		uint8_t b[8] = { NVT_EVENT_RESET_COMPLETE };
++		int e = nvt_read(b, 6);
++		if (!e && b[1] >= want && b[1] <= 0xaf) {
++			printf("GINKGO TOUCH: reset state 0x%02x after %d polls\n", b[1], retry);
++			return 0;
++		}
++		if (retry == 10) {
++			printf("GINKGO TOUCH: reset state 0x%02x %02x %02x %02x %02x (want >= 0x%02x)\n",
++			    b[1], b[2], b[3], b[4], b[5], want);
++		}
++		gt_sleep_ms(10);
++	}
++	return ETIMEDOUT;
++}
++
++/* nvt_download_firmware_hw_crc */
++static int
++nvt_download(void)
++{
++	int e = nvt_parse_bin();
++	if (e) {
++		return e;
++	}
++	for (int retry = 0; retry < 3; retry++) {
++		nvt_bootloader_reset();
++		e = 0;
++		for (uint32_t i = 0; i < nparts && !e; i++) {
++			if (parts[i].size) {
++				e = nvt_write_sram(parts[i].sram, parts[i].size + 1, parts[i].bin);
++			}
++		}
++		if (e) {
++			printf("GINKGO TOUCH: SRAM write failed (%d)\n", e);
++			continue;
++		}
++		nvt_set_crc_bank(NVT_ILM_DES_ADDR, parts[0].sram, NVT_ILM_LENGTH_ADDR, parts[0].size,
++		    NVT_G_ILM_CHECKSUM_ADDR, parts[0].crc);
++		nvt_set_crc_bank(NVT_DLM_DES_ADDR, parts[1].sram, NVT_DLM_LENGTH_ADDR, parts[1].size,
++		    NVT_G_DLM_CHECKSUM_ADDR, parts[1].crc);
++		/* nvt_bld_crc_enable */
++		uint8_t b[2] = { NVT_BLD_CRC_EN_ADDR & 0x7f, 0xff };
++		nvt_set_page(NVT_BLD_CRC_EN_ADDR);
++		nvt_read(b, 2);
++		b[0] = NVT_BLD_CRC_EN_ADDR & 0x7f;
++		b[1] |= 0x80;
++		nvt_write(b, 2);
++		/* nvt_fw_crc_enable */
++		nvt_set_page(NVT_EVENT_BUF_ADDR);
++		b[0] = NVT_EVENT_RESET_COMPLETE; b[1] = 0x00;
++		nvt_write(b, 2);
++		b[0] = NVT_EVENT_HOST_CMD; b[1] = 0xae;
++		nvt_write(b, 2);
++		/* nvt_boot_ready */
++		nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
++		delay(5000);
++		e = nvt_reset_state(0xa0);
++		if (!e) {
++			return 0;
++		}
++	}
++	return e;
++}
++
++/* ---- polling ---- */
++
++static void
++gt_report(const uint8_t *p)
++{
++	bool now[NVT_MAX_FINGERS] = { false };
++	for (unsigned i = 0; i < NVT_MAX_FINGERS; i++) {
++		const uint8_t *d = p + 6 * i;
++		unsigned id = d[0] >> 3, st = d[0] & 7u;
++		if (id == 0 || id > NVT_MAX_FINGERS || (st != 1 && st != 2)) {
++			continue;
++		}
++		int x = (int)((uint32_t)d[1] << 4 | d[3] >> 4);
++		int y = (int)((uint32_t)d[2] << 4 | (d[3] & 0x0f));
++		if (x >= NVT_PANEL_W || y >= NVT_PANEL_H) {
++			continue;
++		}
++		id--;
++		now[id] = true;
++		if (!gt.down[id] || gt.x[id] != x || gt.y[id] != y) {
++			gt.x[id] = x;
++			gt.y[id] = y;
++			sweet_hid_touch((int)id, 1, x, y);
++		}
++	}
++	for (unsigned id = 0; id < NVT_MAX_FINGERS; id++) {
++		if (gt.down[id] && !now[id]) {
++			sweet_hid_touch((int)id, 0, gt.x[id], gt.y[id]);
++		}
++		gt.down[id] = now[id];
++	}
++}
++
++static void
++gt_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	/*
++	 * NT36672A is a TDDI (display + touch in one IC): like Android
++	 * (NVT_TOUCH_SUPPORT_HW_RST 0) only drive TP_RST high, never pulse it;
++	 * the touch MCU is reset through SWRST_N8 (nvt_bootloader_reset).
++	 */
++	gt_gpio(GPIO_RESET, 0, 0, 1, true, true);
++	gt_sleep_ms(20);
++
++	int e = nvt_check_chip();
++	if (e) {
++		printf("GINKGO TOUCH: no NT36672A answered (try ginkgotouch_cs=0); stopping\n");
++		thread_terminate(current_thread());
++	}
++	uint64_t t0 = mach_absolute_time(), ns;
++	e = nvt_download();
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	printf("GINKGO TOUCH: firmware download %s (%d) in %llu ms\n", e ? "FAILED" : "ok", e,
++	    ns / NSEC_PER_MSEC);
++	if (e) {
++		thread_terminate(current_thread());
++	}
++	/* FW info: version, x/y resolution, max touch */
++	uint8_t info[18] = { NVT_EVENT_FWINFO };
++	nvt_set_page(NVT_EVENT_BUF_ADDR | NVT_EVENT_FWINFO);
++	if (!nvt_read(info, 17)) {
++		printf("GINKGO TOUCH: fw ver 0x%02x x_num %u y_num %u abs %ux%u max touch %u\n",
++		    info[1], info[3], info[4], info[5] << 8 | info[6], info[7] << 8 | info[8], info[9]);
++	}
++
++	uint8_t pt[NVT_POINT_LEN + 2];
++	unsigned errors = 0, events = 0;
++	for (;;) {
++		pt[0] = 0;
++		if (nvt_set_page(NVT_EVENT_BUF_ADDR) || nvt_read(pt, NVT_POINT_LEN + 1)) {
++			if ((errors++ % 500u) == 0) {
++				printf("GINKGO TOUCH: event read error (%u)\n", errors);
++			}
++		} else {
++			if (events < 3 && (pt[1] >> 3) && (pt[1] >> 3) <= NVT_MAX_FINGERS) {
++				events++;
++				printf("GINKGO TOUCH: event %02x %02x %02x %02x %02x %02x\n",
++				    pt[1], pt[2], pt[3], pt[4], pt[5], pt[6]);
++			}
++			gt_report(pt + 1);
++		}
++		gt_sleep_ms(10);
++	}
++}
++
++void
++ginkgo_touch_init(void)
++{
++	uint32_t enabled = 1;
++	if (gt.started) {
++		return;
++	}
++	gt.started = true;
++	PE_parse_boot_argn("ginkgotouch", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("GINKGO TOUCH: disabled (ginkgotouch=0)\n");
++		return;
++	}
++	DTEntry node;
++	const void *fw = NULL;
++	unsigned int fw_size = 0;
++	if (SecureDTLookupEntry(NULL, "/ginkgo-touch", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "firmware", &fw, &fw_size) != kSuccess || fw_size < 0x100) {
++		printf("GINKGO TOUCH: no /ginkgo-touch firmware in the device tree (mkadt --touch-fw)\n");
++		return;
++	}
++	gt.fw = fw;
++	gt.fw_size = fw_size;
++	gt.gcc = ml_io_map(GCC_PA, GCC_SIZE);
++	gt.tlmm = ml_io_map(TLMM_WEST_PA, TLMM_SIZE);
++	gt.se = ml_io_map(SE_PA, SE_SIZE);
++	if (!gt.gcc || !gt.tlmm || !gt.se) {
++		printf("GINKGO TOUCH: MMIO mapping failed\n");
++		return;
++	}
++	if (!gt_clocks()) {
++		return;
++	}
++	for (unsigned pin = 6; pin <= 9; pin++) {
++		gt_gpio(pin, 1, 0, 2, false, false);    /* qup02, no pull, 6 mA */
++	}
++	if (!gt_spi_init()) {
++		return;
++	}
++	thread_t thread;
++	if (kernel_thread_start(gt_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
 +}
 +#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
@@ -1219,6 +1946,34 @@ index a62416c..a84c0f6 100644
  			IOLockLock(fFB->fLock);
  			if (off != fFB->fPowerOff) {
  				fFB->fPowerOff = off;
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 27bc49d..10e4864 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -21,6 +21,7 @@
+ #include <IOKit/IOTimerEventSource.h>
+ #include <libkern/c++/OSArray.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/arm64/board_config.h>     /* SWEET_FB_WIDTH/HEIGHT */
+ 
+ #include "IOHIDEventService.h"
+ #include "IOHIDEventServiceUserClient.h"
+@@ -434,10 +435,11 @@ SweetHIDTouch::start(IOService *provider)
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+-	fLogicalW = native ? 1080 : 1125;
+-	fLogicalH = native ? 2400 : 2436;
+-	fOffX = (fLogicalW - 1080) / 2;
+-	fOffY = (fLogicalH - 2400) / 2;
++	/* Panel pixels centred in the presented iPhone X canvas (ginkgo: 1080x2340). */
++	fLogicalW = native ? SWEET_FB_WIDTH : 1125;
++	fLogicalH = native ? SWEET_FB_HEIGHT : 2436;
++	fOffX = (fLogicalW - SWEET_FB_WIDTH) / 2;
++	fOffY = (fLogicalH - SWEET_FB_HEIGHT) / 2;
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 index e6c74aa..3e4e355 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
