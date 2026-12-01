@@ -850,10 +850,10 @@ index 0000000..ba9dfc0
 +#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/dev/ginkgo_touch.c b/bsd/dev/ginkgo_touch.c
 new file mode 100644
-index 0000000..48655ea
+index 0000000..ab71588
 --- /dev/null
 +++ b/bsd/dev/ginkgo_touch.c
-@@ -0,0 +1,911 @@
+@@ -0,0 +1,979 @@
 +/*
 + * GINKGO touchscreen: Novatek NT36672A on SPI (Redmi Note 8, tianma panel).
 + *
@@ -1178,6 +1178,10 @@ index 0000000..48655ea
 +static uint32_t gt_x_irq, gt_x_txw, gt_x_rxw, gt_x_txst;
 +static int gt_x_err;
 +
++/* Test knobs for gt_diag: bytes per FIFO word (4 = 4x8 packing, 1 = 1x8), prefill before M_CMD0. */
++static unsigned gt_fifo_bpw = 4;
++static bool gt_prefill;
++
 +/* One full-duplex transfer of len bytes (tx and/or rx may be NULL). */
 +static int
 +gt_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
@@ -1198,6 +1202,19 @@ index 0000000..48655ea
 +	if (rx) {
 +		wr(gt.se, SE_SPI_RX_TRANS_LEN, len);
 +	}
++	uint32_t sent = 0, got = 0;
++	gt_x_irq = gt_x_txw = gt_x_rxw = 0;
++	gt_x_err = 0;
++	if (tx && gt_prefill) {
++		while (gt_x_txw < gt.tx_depth - 1u && sent < len) {
++			uint32_t w = 0;
++			for (unsigned j = 0; j < gt_fifo_bpw && sent < len; j++) {
++				w |= (uint32_t)tx[sent++] << (8u * j);
++			}
++			wr(gt.se, SE_GENI_TX_FIFOn, w);
++			gt_x_txw++;
++		}
++	}
 +	wr(gt.se, SE_GENI_M_CMD0, op << 27);
 +	/*
 +	 * Like spi-geni-qcom (and sweet's working GENI I2C): arm the TX
@@ -1205,13 +1222,10 @@ index 0000000..48655ea
 +	 * raises TX_WM. Words written straight after M_CMD0 with watermark 0
 +	 * were lost: the SE's own loopback returned all zeros.
 +	 */
-+	if (tx) {
++	if (tx && sent < len) {
 +		wr(gt.se, SE_GENI_TX_WATERMARK, 1);
 +	}
 +
-+	uint32_t sent = 0, got = 0;
-+	gt_x_irq = gt_x_txw = gt_x_rxw = 0;
-+	gt_x_err = 0;
 +	uint64_t deadline;
 +	nanoseconds_to_deadline(2 * NSEC_PER_SEC, &deadline);
 +	for (;;) {
@@ -1227,7 +1241,7 @@ index 0000000..48655ea
 +			uint32_t used = rd(gt.se, SE_GENI_TX_FIFO_STATUS) & 0xfffffffu;
 +			while (used < gt.tx_depth - 1u && sent < len) {
 +				uint32_t w = 0;
-+				for (unsigned j = 0; j < 4 && sent < len; j++) {
++				for (unsigned j = 0; j < gt_fifo_bpw && sent < len; j++) {
 +					w |= (uint32_t)tx[sent++] << (8u * j);
 +				}
 +				wr(gt.se, SE_GENI_TX_FIFOn, w);
@@ -1245,7 +1259,7 @@ index 0000000..48655ea
 +			while (wc--) {
 +				uint32_t w = rd(gt.se, SE_GENI_RX_FIFOn);
 +				gt_x_rxw++;
-+				for (unsigned j = 0; j < 4 && got < len; j++) {
++				for (unsigned j = 0; j < gt_fifo_bpw && got < len; j++) {
 +					rx[got++] = (uint8_t)(w >> (8u * j));
 +				}
 +			}
@@ -1329,7 +1343,15 @@ index 0000000..48655ea
 +	uint32_t sr_same[2], sr_nz[2];
 +	int sr_err[2];
 +	uint8_t id[6];
++	/* loopback variants: rx[0..3], same/8, irq, txw, rxw, err */
++	uint8_t lv_rx[5][4];
++	uint32_t lv_same[5], lv_irq[5], lv_txw[5], lv_rxw[5];
++	int lv_err[5];
 +} gd;
++
++static const char *const gt_lv_name[5] = {
++	"base 12345678", "base FF", "pack 1x8", "no FORCE_DEF", "prefill",
++};
 +
 +/* One nvt_ts_check_chip_ver_trim round; the verdict is spelled out (camera-readable). */
 +static int
@@ -1393,6 +1415,45 @@ index 0000000..48655ea
 +	gd.lb_txw = gt_x_txw;
 +	gd.lb_rxw = gt_x_rxw;
 +	gd.lb_same = same;
++
++	/* Variants: which part of the TX path loses the data? */
++	static const uint8_t ff[8] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	for (int v = 0; v < 5; v++) {
++		const uint8_t *tp = v == 1 ? ff : pat;
++		if (v == 2) {
++			gt_fifo_bpw = 1;
++			wr(gt.se, SE_GENI_TX_PACKING_CFG0, 0xffu);
++			wr(gt.se, SE_GENI_TX_PACKING_CFG1, 0);
++			wr(gt.se, SE_GENI_RX_PACKING_CFG0, 0xffu);
++			wr(gt.se, SE_GENI_RX_PACKING_CFG1, 0);
++		}
++		if (v == 3) {
++			wr(gt.se, GENI_FORCE_DEFAULT, 0);
++		}
++		if (v == 4) {
++			gt_prefill = true;
++		}
++		uint8_t r[8] = { 0 };
++		wr(gt.se, SE_SPI_LOOPBACK, 1);
++		gd.lv_err[v] = gt_spi_xfer(tp, r, 8);
++		wr(gt.se, SE_SPI_LOOPBACK, 0);
++		gd.lv_same[v] = 0;
++		for (int i = 0; i < 8; i++) {
++			gd.lv_same[v] += r[i] == tp[i];
++		}
++		memcpy(gd.lv_rx[v], r, 4);
++		gd.lv_irq[v] = gt_x_irq;
++		gd.lv_txw[v] = gt_x_txw;
++		gd.lv_rxw[v] = gt_x_rxw;
++		/* back to the normal configuration */
++		gt_fifo_bpw = 4;
++		gt_prefill = false;
++		wr(gt.se, SE_GENI_TX_PACKING_CFG0, PACK0);
++		wr(gt.se, SE_GENI_TX_PACKING_CFG1, PACK1);
++		wr(gt.se, SE_GENI_RX_PACKING_CFG0, PACK0);
++		wr(gt.se, SE_GENI_RX_PACKING_CFG1, PACK1);
++		wr(gt.se, GENI_FORCE_DEFAULT, 1);
++	}
 +	printf("GINKGO TOUCH: LOOPBACK %s  [%02x %02x %02x %02x %02x %02x %02x %02x] (%d)\n",
 +	    !e && same == 8 ? "OK" : "BAD", rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7], e);
 +
@@ -1674,13 +1735,20 @@ index 0000000..48655ea
 +		/* Repeat the findings so a camera can't miss them (3 min). */
 +		for (int i = 0; i < 18; i++) {
 +			gt_sleep_ms(10000);
-+			printf("GINKGO TOUCH SUMMARY %d: LOOPBACK %s same %u/8 rx %02x %02x %02x %02x txw %u rxw %u irq 0x%x err %d | "
-+			    "SRAM 6M %s %u/8 nz %u err %d | SRAM 1M %s %u/8 nz %u err %d | last id %02x %02x %02x %02x %02x %02x\n",
-+			    i, gd.lb_same == 8 && !gd.lb_err ? "OK" : "BAD", gd.lb_same, gd.lb_rx[0], gd.lb_rx[1],
-+			    gd.lb_rx[2], gd.lb_rx[3], gd.lb_txw, gd.lb_rxw, gd.lb_irq, gd.lb_err,
-+			    gd.sr_same[0] == 8 && !gd.sr_err[0] ? "OK" : "BAD", gd.sr_same[0], gd.sr_nz[0], gd.sr_err[0],
-+			    gd.sr_same[1] == 8 && !gd.sr_err[1] ? "OK" : "BAD", gd.sr_same[1], gd.sr_nz[1], gd.sr_err[1],
++			printf("TOUCH SUMMARY %d  (id %02x %02x %02x %02x %02x %02x)\n", i,
 +			    gd.id[0], gd.id[1], gd.id[2], gd.id[3], gd.id[4], gd.id[5]);
++			for (int v = 0; v < 5; v++) {
++				uint32_t q = gd.lv_irq[v];
++				printf("LB %d %-13s %s rx %02x %02x %02x %02x tx%u rx%u %s%s%s%s%s e%d\n", v, gt_lv_name[v],
++				    gd.lv_same[v] == 8 && !gd.lv_err[v] ? "OK " : "BAD", gd.lv_rx[v][0], gd.lv_rx[v][1],
++				    gd.lv_rx[v][2], gd.lv_rx[v][3], gd.lv_txw[v], gd.lv_rxw[v],
++				    (q & M_CMD_DONE) ? "DONE " : "", (q & M_TX_WM) ? "TXWM " : "",
++				    (q & M_RX_WM) ? "RXWM " : "", (q & M_RX_LAST) ? "RXLAST " : "",
++				    (q & M_ERRORS) ? "ERR " : "", gd.lv_err[v]);
++			}
++			printf("SRAM 6M %s %u/8 nz%u | 1M %s %u/8 nz%u\n",
++			    gd.sr_same[0] == 8 && !gd.sr_err[0] ? "OK" : "BAD", gd.sr_same[0], gd.sr_nz[0],
++			    gd.sr_same[1] == 8 && !gd.sr_err[1] ? "OK" : "BAD", gd.sr_same[1], gd.sr_nz[1]);
 +		}
 +		thread_terminate(current_thread());
 +	}
