@@ -2212,7 +2212,7 @@ index 06bb568..d860cb8 100644
  }
  #endif
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
-index b082a10..685b79a 100644
+index b082a10..0684696 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
 @@ -79,6 +79,9 @@
@@ -2225,21 +2225,23 @@ index b082a10..685b79a 100644
  
  extern boolean_t        idle_enable;
  extern uint64_t         wake_abstime;
-@@ -484,6 +487,12 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
+@@ -484,6 +487,14 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
  void __attribute__((noreturn))
  cpu_idle(void)
  {
 +#if defined(ARM64_BOARD_CONFIG_GINKGO)
 +	{
 +		static uint32_t ginkgo_idle_count;
-+		ginkgo_hud(6, "IDLE", ++ginkgo_idle_count);
++		if (getCpuDatap()->cpu_number == 0) {
++			ginkgo_hud(6, "IDLE", ++ginkgo_idle_count);
++		}
 +	}
 +#endif
  	cpu_data_t     *cpu_data_ptr = getCpuDatap();
  	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;
  	bool idle_disallowed = false;
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index a1f2a91..938b58c 100644
+index a1f2a91..2317c02 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -91,6 +91,9 @@ TUNABLE_WRITEABLE(boolean_t, skip_second_stage_lock_on_dev_fused, "skip_second_s
@@ -2252,7 +2254,7 @@ index a1f2a91..938b58c 100644
  
  #define MPIDR_CPU_ID(mpidr_el1_val)             (((mpidr_el1_val) & MPIDR_AFF0_MASK) >> MPIDR_AFF0_SHIFT)
  #define MPIDR_CLUSTER_ID(mpidr_el1_val)         (((mpidr_el1_val) & MPIDR_AFF1_MASK) >> MPIDR_AFF1_SHIFT)
-@@ -2053,6 +2056,23 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2053,6 +2056,28 @@ ml_set_decrementer(uint32_t dec_value)
  	} else {
  		__builtin_arm_wsr64("CNTV_TVAL_EL0", (uint64_t)dec_value);
  	}
@@ -2261,10 +2263,15 @@ index a1f2a91..938b58c 100644
 +		extern uint64_t ginkgo_gicr_state(void);
 +		extern uint64_t ginkgo_gicr_fix(void);
 +		static uint32_t ginkgo_dec_count;
++		/* Every CPU re-asserts its own redistributor; only CPU0 draws the HUD. */
++		uint64_t fix = ginkgo_gicr_fix();
++		if (cdp->cpu_number != 0) {
++			return;
++		}
 +		uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
 +		ginkgo_hud(3, "DEC ", ((uint64_t)(++ginkgo_dec_count & 0xffff) << 48) |
 +		    ((ctl & 0xff) << 32) | dec_value);
-+		ginkgo_hud(7, "FIX ", ginkgo_gicr_fix());
++		ginkgo_hud(7, "FIX ", fix);
 +		ginkgo_hud(4, "GICR", ginkgo_gicr_state());
 +		ginkgo_hud(5, "ICC ",
 +		    ((__builtin_arm_rsr64("ICC_PMR_EL1") & 0xff) << 48) |
@@ -2277,7 +2284,7 @@ index a1f2a91..938b58c 100644
  
  /**
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 24f1abc..a38fbc6 100644
+index 24f1abc..32174d8 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -83,8 +83,15 @@
@@ -2296,13 +2303,15 @@ index 24f1abc..a38fbc6 100644
  
  #ifndef __arm64__
  #error Should only be compiling for arm64.
-@@ -1865,8 +1872,22 @@ sleh_irq(arm_saved_state_t *state)
+@@ -1865,8 +1872,28 @@ sleh_irq(arm_saved_state_t *state)
  	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
  
  	if (intid >= 1020 && intid <= 1023) {
 +#if defined(ARM64_BOARD_CONFIG_GINKGO)
 +		ginkgo_irq_spurious++;
-+		ginkgo_hud(2, "SPUR", ginkgo_irq_spurious);
++		if (cdp->cpu_number == 0) {
++			ginkgo_hud(2, "SPUR", ginkgo_irq_spurious);
++		}
 +#endif
  		return; /* spurious */
  	}
@@ -2310,10 +2319,14 @@ index 24f1abc..a38fbc6 100644
 +	ginkgo_irq_last = intid;
 +	if (intid == sweet_vtimer_intid) {
 +		ginkgo_irq_vtimer++;
-+		ginkgo_hud(0, "VTMR", ginkgo_irq_vtimer);
++		if (cdp->cpu_number == 0) {
++			ginkgo_hud(0, "VTMR", ginkgo_irq_vtimer);
++		}
 +	} else {
 +		ginkgo_irq_other++;
-+		ginkgo_hud(1, "IRQO", ((uint64_t)intid << 32) | ginkgo_irq_other);
++		if (cdp->cpu_number == 0) {
++			ginkgo_hud(1, "IRQO", ((uint64_t)intid << 32) | ginkgo_irq_other);
++		}
 +	}
 +#endif
  	if (intid == sweet_vtimer_intid) {
@@ -2542,16 +2555,21 @@ index 1e7ca07..a1c2cd2 100644
  	if (vm_compression_limit == 0) {
  		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
-index 6089db9..8df9e92 100644
+index 6089db9..1969194 100644
 --- a/pexpert/arm/pe_fiq.c
 +++ b/pexpert/arm/pe_fiq.c
-@@ -50,6 +50,52 @@ _gic_write32(vm_offset_t addr, uint32_t value)
+@@ -50,6 +50,59 @@ _gic_write32(vm_offset_t addr, uint32_t value)
  #define gicr_write32(offset, data) (_gic_write32(gicr_pe_base + (offset), (data)))
  #define gicr_read64(offset) (_gic_read64(gicr_pe_base + (offset)))
  
 +#if defined(ARM64_BOARD_CONFIG_GINKGO)
-+/* ginkgo bring-up: boot CPU redistributor, for the HUD (ml_set_decrementer). */
++/*
++ * ginkgo bring-up: each CPU's redistributor (pe_init_fiq records it), so
++ * ml_set_decrementer can re-assert that CPU's PPI/SGI enables; CPU0's also
++ * feeds the HUD.
++ */
 +static vm_offset_t ginkgo_gicr_pe0;
++static vm_offset_t ginkgo_gicr_pe[MAX_CPUS];
 +uint64_t ginkgo_gicr_state(void);
 +uint64_t
 +ginkgo_gicr_state(void)
@@ -2575,36 +2593,44 @@ index 6089db9..8df9e92 100644
 +uint64_t
 +ginkgo_gicr_fix(void)
 +{
-+	if (!ginkgo_gicr_pe0) {
++	int cpu = ml_get_cpu_number_local();
++	vm_offset_t pe = (cpu >= 0 && cpu < MAX_CPUS) ? ginkgo_gicr_pe[cpu] : 0;
++	if (!pe) {
 +		return ~0ULL;
 +	}
 +	uint32_t want = (1U << sweet_vtimer_intid) | (1U << SWEET_IPI_SGI);
-+	if ((_gic_read32(ginkgo_gicr_pe0 + GICR_ISENABLER0) & want) != want) {
-+		ginkgo_gicr_fixes++;
-+		_gic_write32(ginkgo_gicr_pe0 + GICR_IGROUPR0, 0xFFFFFFFF);
++	if ((_gic_read32(pe + GICR_ISENABLER0) & want) != want) {
++		os_atomic_inc(&ginkgo_gicr_fixes, relaxed);
++		_gic_write32(pe + GICR_IGROUPR0, 0xFFFFFFFF);
 +		for (unsigned int i = 0; i < 32; i += 4) {
-+			_gic_write32(ginkgo_gicr_pe0 + GICR_IPRIORITYR0 + i, 0xA0A0A0A0);
++			_gic_write32(pe + GICR_IPRIORITYR0 + i, 0xA0A0A0A0);
 +		}
-+		_gic_write32(ginkgo_gicr_pe0 + GICR_ISENABLER0, want);
++		_gic_write32(pe + GICR_ISENABLER0, want);
 +		__builtin_arm_dsb(DSB_SY);
 +	}
 +	return ((uint64_t)(ginkgo_gicr_fixes & 0xffff) << 48) |
 +	       ((uint64_t)(sweet_vtimer_intid & 0xff) << 40) |
-+	       ((uint64_t)(_gic_read32(ginkgo_gicr_pe0 + GICR_WAKER) & 0xffff) << 32) |
-+	       _gic_read32(ginkgo_gicr_pe0 + GICR_IGROUPR0);
++	       ((uint64_t)(cpu & 0xff) << 32 | (uint64_t)(_gic_read32(pe + GICR_WAKER) & 0xff) << 36) |
++	       _gic_read32(pe + GICR_IGROUPR0);
 +}
 +#endif
 +
  static vm_offset_t
  find_gicr_pe_base()
  {
-@@ -145,6 +191,11 @@ pe_init_fiq()
+@@ -145,6 +198,17 @@ pe_init_fiq()
  
  	// Find the redistributor for this processor
  	vm_offset_t gicr_pe_base = find_gicr_pe_base();
 +#if defined(ARM64_BOARD_CONFIG_GINKGO)
-+	if (ml_get_cpu_number_local() == 0) {
-+		ginkgo_gicr_pe0 = gicr_pe_base;
++	{
++		int cpu = ml_get_cpu_number_local();
++		if (cpu >= 0 && cpu < MAX_CPUS) {
++			ginkgo_gicr_pe[cpu] = gicr_pe_base;
++		}
++		if (cpu == 0) {
++			ginkgo_gicr_pe0 = gicr_pe_base;
++		}
 +	}
 +#endif
  
