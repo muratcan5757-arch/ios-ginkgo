@@ -850,10 +850,10 @@ index 0000000..ba9dfc0
 +#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/dev/ginkgo_touch.c b/bsd/dev/ginkgo_touch.c
 new file mode 100644
-index 0000000..cb4c202
+index 0000000..48655ea
 --- /dev/null
 +++ b/bsd/dev/ginkgo_touch.c
-@@ -0,0 +1,910 @@
+@@ -0,0 +1,911 @@
 +/*
 + * GINKGO touchscreen: Novatek NT36672A on SPI (Redmi Note 8, tianma panel).
 + *
@@ -1320,6 +1320,17 @@ index 0000000..cb4c202
 +	delay(1000);
 +}
 +
++/* Diagnostic results, repeated in the summary line after a failed probe. */
++static struct {
++	bool ran;
++	int lb_err;
++	uint8_t lb_rx[8];
++	uint32_t lb_irq, lb_txw, lb_rxw, lb_same;
++	uint32_t sr_same[2], sr_nz[2];
++	int sr_err[2];
++	uint8_t id[6];
++} gd;
++
 +/* One nvt_ts_check_chip_ver_trim round; the verdict is spelled out (camera-readable). */
 +static int
 +nvt_check_chip_once(unsigned tries, const char *tag)
@@ -1358,16 +1369,6 @@ index 0000000..cb4c202
 + * the NT36672A event buffer SRAM (0x21C10, harmless before firmware
 + * download) at two SPI clocks.
 + */
-+static struct {
-+	bool ran;
-+	int lb_err;
-+	uint8_t lb_rx[8];
-+	uint32_t lb_irq, lb_txw, lb_rxw, lb_same;
-+	uint32_t sr_same[2], sr_nz[2];
-+	int sr_err[2];
-+	uint8_t id[6];
-+} gd;
-+
 +static void
 +gt_diag(void)
 +{
