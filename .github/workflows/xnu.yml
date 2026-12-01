@@ -56,6 +56,13 @@ jobs:
           # libfirehose_kernel is built arm64e-only; the SWEET/GINKGO kernels are plain arm64
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
           grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
+          # GINKGO (Cortex-A53/A73, ARMv8.0): libfirehose_kernel is built by xcodebuild,
+          # outside xnu's MACHINE_FLAGS, so Apple clang's default CPU (apple-m1) put LSE
+          # atomics and ldapr into the kernel (ginkgo/check-isa.py). Pin its arm64 slice.
+          if [ "$MACHINE_CONFIG" = GINKGO ]; then
+            sed -i '' "s/VALID_ARCHS=\"x86_64 arm64e arm64\"/& OTHER_CFLAGS='\$(inherited) -Xarch_arm64 -mcpu=cortex-a53'/" dxb/build.sh
+            grep -n 'Xarch_arm64 -mcpu=cortex-a53' dxb/build.sh
+          fi
           ls dxb/patches
 
       - name: Deps
