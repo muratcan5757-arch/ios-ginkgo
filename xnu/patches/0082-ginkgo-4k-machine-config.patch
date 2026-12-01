@@ -437,6 +437,24 @@ index c013288..1dc7c57 100644
  #define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
  #endif
  
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 1e7ca07..a1c2cd2 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -811,7 +811,12 @@ vm_compressor_set_size(void)
+ 	compressor_pool_max_size = C_SEG_MAX_LIMIT;
+ 	compressor_pool_max_size *= c_seg_bufsize;
+ 
+-#if XNU_TARGET_OS_OSX
++	/*
++	 * ginkgo: the macOS pool (16 x max_mem = 48GB of VA for 3GB) does not fit
++	 * the iOS kernel VA layout of the 4K GINKGO kernel next to the zone map
++	 * (kmem_range_init: ... failing for claim compressor). Size it like iOS.
++	 */
++#if XNU_TARGET_OS_OSX && !defined(ARM64_BOARD_CONFIG_GINKGO)
+ 
+ 	if (vm_compression_limit == 0) {
+ 		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
 diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
 index b99c2f4..e1f4282 100644
 --- a/pexpert/pexpert/arm64/SWEET.h
