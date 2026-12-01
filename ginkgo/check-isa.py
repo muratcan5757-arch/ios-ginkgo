@@ -24,6 +24,11 @@ PATTERNS = {
 }
 
 
+# Constant tables that live in __TEXT_EXEC next to hand-written crypto asm:
+# their words can decode as anything (SHA-256 K[57] = 0x78a5636f = ldumaxah).
+DATA_SYMBOLS = {'K256', 'K512', '_K256', '_K512'}
+
+
 def segments_and_symbols(d):
     _, _, _, _, ncmds, _, _ = struct.unpack_from('<IiiIIII', d, 0)
     off, text, syms = 32, None, []
@@ -59,10 +64,13 @@ def main(path):
     for line in asm.splitlines():
         for k, p in PATTERNS.items():
             if re.search(p, line):
-                counts[k] += 1
                 a = int(line.split(':')[0], 16)
                 i = bisect.bisect_right(addrs, a) - 1
-                funcs[k][syms[i][1] if i >= 0 else '?'] += 1
+                sym = syms[i][1] if i >= 0 else '?'
+                if sym in DATA_SYMBOLS:
+                    continue
+                counts[k] += 1
+                funcs[k][sym] += 1
     bad = sum(counts.values())
     for k in PATTERNS:
         top = ', '.join(f'{n}({c})' for n, c in funcs[k].most_common(4))
