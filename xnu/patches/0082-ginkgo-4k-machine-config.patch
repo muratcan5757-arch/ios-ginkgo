@@ -247,6 +247,37 @@ index d74c063..3297745 100644
  	SOCD_TRACE_XNU(START_IOKIT);
  	assert(gRootNub != NULL);
  	bool ok = gRootNub->startIOServiceMatching();
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 2545cf9..beef4f9 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -73,16 +73,26 @@ SweetCPU::start(IOService *provider)
+ 	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	/* ginkgo: MPIDR Aff1 = cluster (0 Silver A53, 1 Gold A73), Aff0 = core 0-3 */
++	if ((cpu->phys_id >> 8) > 1 || (cpu->phys_id & 0xff) > 3 ||
++	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
++#else
+ 	/* MPIDR Aff1 = core: 0x000-0x500 A55, 0x600/0x700 A76 */
+ 	if (cpu->phys_id > 0x700 || (cpu->phys_id & 0xff) != 0 ||
+ 	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
++#endif
+ 		panic("SWEET CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
+ 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+ 	}
+ 	if (!IOCPU::start(provider)) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	cpuName = OSSymbol::withCStringNoCopy("Kryo 260");
++#else
+ 	cpuName = OSSymbol::withCStringNoCopy("Kryo 470");
++#endif
+ 	if (cpuName == NULL) {
+ 		return false;
+ 	}
 diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
 index aca295c..5ff1de3 100644
 --- a/libkern/conf/Makefile.template
@@ -448,11 +479,74 @@ index 06bb568..d860cb8 100644
  	__asm__ volatile("dsb ishst" ::: "memory");
  }
  #endif
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index b082a10..685b79a 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -79,6 +79,9 @@
+ 
+ 
+ #include <libkern/section_keywords.h>
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++#include <arm64/sweet_early.h> /* ginkgo_hud */
++#endif
+ 
+ extern boolean_t        idle_enable;
+ extern uint64_t         wake_abstime;
+@@ -484,6 +487,12 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
+ void __attribute__((noreturn))
+ cpu_idle(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	{
++		static uint32_t ginkgo_idle_count;
++		ginkgo_hud(6, "IDLE", ++ginkgo_idle_count);
++	}
++#endif
+ 	cpu_data_t     *cpu_data_ptr = getCpuDatap();
+ 	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;
+ 	bool idle_disallowed = false;
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index a1f2a91..5b61e03 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -91,6 +91,9 @@ TUNABLE_WRITEABLE(boolean_t, skip_second_stage_lock_on_dev_fused, "skip_second_s
+ #if KPC
+ #include <kern/kpc.h>
+ #endif
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++#include <arm64/sweet_early.h> /* ginkgo_hud */
++#endif
+ 
+ #define MPIDR_CPU_ID(mpidr_el1_val)             (((mpidr_el1_val) & MPIDR_AFF0_MASK) >> MPIDR_AFF0_SHIFT)
+ #define MPIDR_CLUSTER_ID(mpidr_el1_val)         (((mpidr_el1_val) & MPIDR_AFF1_MASK) >> MPIDR_AFF1_SHIFT)
+@@ -2053,6 +2056,21 @@ ml_set_decrementer(uint32_t dec_value)
+ 	} else {
+ 		__builtin_arm_wsr64("CNTV_TVAL_EL0", (uint64_t)dec_value);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	{
++		extern uint64_t ginkgo_gicr_state(void);
++		static uint32_t ginkgo_dec_count;
++		uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++		ginkgo_hud(3, "DEC ", ((uint64_t)(++ginkgo_dec_count & 0xffff) << 48) |
++		    ((ctl & 0xff) << 32) | dec_value);
++		ginkgo_hud(4, "GICR", ginkgo_gicr_state());
++		ginkgo_hud(5, "ICC ",
++		    ((__builtin_arm_rsr64("ICC_PMR_EL1") & 0xff) << 48) |
++		    ((__builtin_arm_rsr64("ICC_RPR_EL1") & 0xff) << 40) |
++		    ((__builtin_arm_rsr64("ICC_IGRPEN1_EL1") & 1) << 32) |
++		    (__builtin_arm_rsr64("ICC_HPPIR1_EL1") & 0xffffff));
++	}
++#endif
+ }
+ 
+ /**
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 24f1abc..61a2591 100644
+index 24f1abc..a38fbc6 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -83,8 +83,14 @@
+@@ -83,8 +83,15 @@
  
  #if CONFIG_UBSAN_MINIMAL
  #include <san/ubsan_minimal.h>
@@ -460,6 +554,7 @@ index 24f1abc..61a2591 100644
  #endif /* CONFIG_UBSAN_MINIMAL */
  
 +#if defined(ARM64_BOARD_CONFIG_GINKGO)
++#include <arm64/sweet_early.h>
 +/* ginkgo bring-up: IRQ counters printed by IOKitInitializeTime (IOStartIOKit.cpp). */
 +volatile uint32_t ginkgo_irq_vtimer, ginkgo_irq_other, ginkgo_irq_spurious, ginkgo_irq_last;
 +#endif
@@ -467,12 +562,13 @@ index 24f1abc..61a2591 100644
  
  #ifndef __arm64__
  #error Should only be compiling for arm64.
-@@ -1865,8 +1871,19 @@ sleh_irq(arm_saved_state_t *state)
+@@ -1865,8 +1872,22 @@ sleh_irq(arm_saved_state_t *state)
  	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
  
  	if (intid >= 1020 && intid <= 1023) {
 +#if defined(ARM64_BOARD_CONFIG_GINKGO)
 +		ginkgo_irq_spurious++;
++		ginkgo_hud(2, "SPUR", ginkgo_irq_spurious);
 +#endif
  		return; /* spurious */
  	}
@@ -480,8 +576,10 @@ index 24f1abc..61a2591 100644
 +	ginkgo_irq_last = intid;
 +	if (intid == sweet_vtimer_intid) {
 +		ginkgo_irq_vtimer++;
++		ginkgo_hud(0, "VTMR", ginkgo_irq_vtimer);
 +	} else {
 +		ginkgo_irq_other++;
++		ginkgo_hud(1, "IRQO", ((uint64_t)intid << 32) | ginkgo_irq_other);
 +	}
 +#endif
  	if (intid == sweet_vtimer_intid) {
@@ -557,7 +655,7 @@ index 023086f..efe10cf 100644
  
  	/* Ensure TTEs are visible */
 diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
-index 6928957..dc7699a 100644
+index 6928957..18191c4 100644
 --- a/osfmk/arm64/sweet_early.c
 +++ b/osfmk/arm64/sweet_early.c
 @@ -11,11 +11,11 @@
@@ -576,6 +674,70 @@ index 6928957..dc7699a 100644
  #define EARLY_SCALE 2u
  #define EARLY_CELL_W (8u * EARLY_SCALE)
  #define EARLY_CELL_H (16u * EARLY_SCALE)
+@@ -125,6 +125,49 @@ sweet_early_panic(const char *fmt, va_list *args)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++/*
++ * ginkgo bring-up HUD: "TAG:0123456789ABCDEF" in the top-right corner, row
++ * `slot`, drawn straight into the framebuffer through the same lock-free
++ * alias as the early console (safe from IRQ context; ignores early_disabled).
++ */
++void
++ginkgo_hud(unsigned int slot, const char *tag, uint64_t value)
++{
++	static const char hex[] = "0123456789ABCDEF";
++	char buf[21];
++	unsigned int n = 0;
++	for (unsigned int i = 0; i < 4; i++) {
++		buf[n++] = tag[i] ? tag[i] : ' ';
++	}
++	buf[n++] = ':';
++	for (int i = 15; i >= 0; i--) {
++		buf[n++] = hex[(value >> (i * 4)) & 0xf];
++	}
++	unsigned int x0 = EARLY_WIDTH - n * EARLY_CELL_W - 8;
++	unsigned int y0 = 8 + slot * (EARLY_CELL_H + 4);
++	if (y0 + EARLY_CELL_H > EARLY_HEIGHT) {
++		return;
++	}
++	for (unsigned int c = 0; c < n; c++) {
++		const unsigned char *glyph = iso_font + (unsigned char)buf[c] * 16;
++		for (unsigned int gy = 0; gy < 16; gy++) {
++			for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
++				volatile uint32_t *line = EARLY_FB +
++				    (y0 + gy * EARLY_SCALE + sy) * EARLY_STRIDE + x0 + c * EARLY_CELL_W;
++				for (unsigned int gx = 0; gx < 8; gx++) {
++					uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0xffffff00u : 0xff0000a0u;
++					for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
++						line[gx * EARLY_SCALE + sx] = pixel;
++					}
++				}
++			}
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++#endif
++
+ void
+ sweet_early_relocate(uint64_t base)
+ {
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+index d7a25f2..ab32e04 100644
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -12,6 +12,9 @@ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++void ginkgo_hud(unsigned int slot, const char *tag, uint64_t value);
++#endif
+ #else
+ static inline void sweet_early_mark(unsigned int stage, const char *label)
+ {
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 index bec97fb..0898a7d 100644
 --- a/osfmk/kern/startup.c
@@ -645,6 +807,45 @@ index 1e7ca07..a1c2cd2 100644
  
  	if (vm_compression_limit == 0) {
  		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 6089db9..6b82e6f 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -50,6 +50,22 @@ _gic_write32(vm_offset_t addr, uint32_t value)
+ #define gicr_write32(offset, data) (_gic_write32(gicr_pe_base + (offset), (data)))
+ #define gicr_read64(offset) (_gic_read64(gicr_pe_base + (offset)))
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++/* ginkgo bring-up: boot CPU redistributor, for the HUD (ml_set_decrementer). */
++static vm_offset_t ginkgo_gicr_pe0;
++uint64_t ginkgo_gicr_state(void);
++uint64_t
++ginkgo_gicr_state(void)
++{
++	if (!ginkgo_gicr_pe0) {
++		return ~0ULL;
++	}
++	/* SGI/PPI frame: ISENABLER0 (high word), ISPENDR0 (low word) */
++	return ((uint64_t)_gic_read32(ginkgo_gicr_pe0 + 0x10100) << 32) |
++	       _gic_read32(ginkgo_gicr_pe0 + 0x10200);
++}
++#endif
++
+ static vm_offset_t
+ find_gicr_pe_base()
+ {
+@@ -145,6 +161,11 @@ pe_init_fiq()
+ 
+ 	// Find the redistributor for this processor
+ 	vm_offset_t gicr_pe_base = find_gicr_pe_base();
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	if (ml_get_cpu_number_local() == 0) {
++		ginkgo_gicr_pe0 = gicr_pe_base;
++	}
++#endif
+ 
+ 	// Mark this PE to be awake
+ 	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
 diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
 index b99c2f4..e1f4282 100644
 --- a/pexpert/pexpert/arm64/SWEET.h
