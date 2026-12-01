@@ -850,10 +850,10 @@ index 0000000..ba9dfc0
 +#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/dev/ginkgo_touch.c b/bsd/dev/ginkgo_touch.c
 new file mode 100644
-index 0000000..177497e
+index 0000000..fff2ffa
 --- /dev/null
 +++ b/bsd/dev/ginkgo_touch.c
-@@ -0,0 +1,718 @@
+@@ -0,0 +1,719 @@
 +/*
 + * GINKGO touchscreen: Novatek NT36672A on SPI (Redmi Note 8, tianma panel).
 + *
@@ -1093,9 +1093,10 @@ index 0000000..177497e
 +	printf("GINKGO TOUCH: se2 fw 0x%x proto %u status 0x%x if_disable %u fifo tx %u rx %u (width %u/%u)\n",
 +	    fw, (fw >> 8) & 0xffu, rd(gt.se, SE_GENI_STATUS), rd(gt.se, GENI_IF_DISABLE_RO) & 1u,
 +	    gt.tx_depth, gt.rx_depth, (p0 >> 24) & 0x3fu, (p1 >> 24) & 0x3fu);
-+	if (((fw >> 8) & 0xffu) != 2u || (rd(gt.se, GENI_IF_DISABLE_RO) & 1u) ||
++	/* FW_REV protocol: 0 none, 1 SPI, 2 UART, 3 I2C (qcom-geni-se.h) */
++	if (((fw >> 8) & 0xffu) != 1u || (rd(gt.se, GENI_IF_DISABLE_RO) & 1u) ||
 +	    gt.tx_depth < 2 || gt.rx_depth < 2 || ((p0 >> 24) & 0x3fu) != 32u) {
-+		printf("GINKGO TOUCH: SE2 is not a usable SPI engine (need TZ-loaded SPI fw, 32-bit FIFO)\n");
++		printf("GINKGO TOUCH: SE2 is not a usable SPI engine (need proto 1 = SPI, 32-bit FIFO)\n");
 +		return false;
 +	}
 +	uint32_t cs_high = 1, div = 3;  /* 19.2 MHz / 3 = 6.4 MHz (DT max 8 MHz) */
