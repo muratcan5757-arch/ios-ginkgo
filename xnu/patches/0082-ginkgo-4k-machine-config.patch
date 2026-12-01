@@ -25,10 +25,10 @@ index 6630131..9679c86 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/ginkgo_emmc.c b/bsd/dev/ginkgo_emmc.c
 new file mode 100644
-index 0000000..30c1b2c
+index 0000000..1fe9a0e
 --- /dev/null
 +++ b/bsd/dev/ginkgo_emmc.c
-@@ -0,0 +1,714 @@
+@@ -0,0 +1,813 @@
 +/*
 + * GINKGO internal eMMC root device (Redmi Note 8, SM6125 sdhc_1 @ 0x4744000,
 + * "qcom,sdhci-msm-v5", 8-bit eMMC).
@@ -102,9 +102,12 @@ index 0000000..30c1b2c
 +#define XFER_READ               (1u << 4)
 +#define XFER_MULTI              (1u << 5)
 +
-+#define CMD_RESP_NONE           0x0u
-+#define CMD_RESP_48             0x2u
-+#define CMD_RESP_48_BUSY        0x3u
++/* Response kinds for emmc_cmd (mapped to SDHCI command flags there). */
++#define CMD_RESP_NONE           0u      /* CMD0 */
++#define CMD_RESP_48             1u      /* R1: 48-bit, CRC + index checked */
++#define CMD_RESP_48_BUSY        2u      /* R1b */
++#define CMD_RESP_136            3u      /* R2: CID/CSD, CRC checked */
++#define CMD_RESP_48_RAW         4u      /* R3: OCR, no CRC or index */
 +#define CMD_CRC                 (1u << 3)
 +#define CMD_INDEX               (1u << 4)
 +#define CMD_DATA                (1u << 5)
@@ -245,10 +248,14 @@ index 0000000..30c1b2c
 +		}
 +	}
 +	wr32(SDHCI_ARG, arg);
-+	uint32_t cmd = (idx << 8) | resp_flags | (data ? CMD_DATA : 0);
-+	if (resp_flags != CMD_RESP_NONE) {
-+		cmd |= CMD_CRC | CMD_INDEX;
-+	}
++	static const uint32_t sdhci_resp[] = {
++		[CMD_RESP_NONE] = 0x0,
++		[CMD_RESP_48] = 0x2 | CMD_CRC | CMD_INDEX,
++		[CMD_RESP_48_BUSY] = 0x3 | CMD_CRC | CMD_INDEX,
++		[CMD_RESP_136] = 0x1 | CMD_CRC,
++		[CMD_RESP_48_RAW] = 0x2,
++	};
++	uint32_t cmd = (idx << 8) | sdhci_resp[resp_flags] | (data ? CMD_DATA : 0);
 +	wr32(SDHCI_XFER_CMD, (cmd << 16) | xfer);   /* writing the command starts it */
 +
 +	int error = emmc_wait_int(INT_CMD_DONE, CMD_TIMEOUT_NS, NULL);
@@ -312,55 +319,147 @@ index 0000000..30c1b2c
 +static uint8_t emmc_buf[MAX_BLOCKS * SECTOR] __attribute__((aligned(64)));
 +
 +/*
-+ * ABL leaves the host clocked (INT_CLK_EN | INT_CLK_STABLE) but with the card
-+ * clock off (boot 12: CLK 0x0003, CMD8 never completed). Turn the SD clock
-+ * back on with ABL's divider, then find the card: CMD13 with the RCAs Linux
-+ * (1) and UEFI loaders (2) use, CMD7 to select it if it is in stand-by.
++ * ABL shuts sdhc_1 down before it jumps to us (boot 12/13: power control 0,
++ * host control 0, card clock off; with the clock on, commands still never
++ * issue). So initialise host and card from scratch like Linux sdhci-msm +
++ * mmc core, without touching GCC: keep ABL's core clock and divide it with
++ * the SDHCI divider.
++ *
++ * sdhci-msm v5 power IRQ handshake: a bus power change raises
++ * CORE_PWRCTL_STATUS; software (here: polling) acks it in CORE_PWRCTL_CLEAR
++ * and reports success in CORE_PWRCTL_CTL.
 + */
-+static const char *const mmc_states[] = {
-+	"idle", "ready", "ident", "stby", "tran", "data", "rcv", "prg", "dis", "btst", "slp",
-+};
++#define SDHCI_CAPS2             0x44
++#define MSM_PWRCTL_STATUS       0x240
++#define MSM_PWRCTL_MASK         0x244
++#define MSM_PWRCTL_CLEAR        0x248
++#define MSM_PWRCTL_CTL          0x24c
++#define PWRCTL_BUS_OFF          (1u << 0)
++#define PWRCTL_BUS_ON           (1u << 1)
++#define PWRCTL_IO_LOW           (1u << 2)
++#define PWRCTL_IO_HIGH          (1u << 3)
++#define PWRCTL_BUS_SUCCESS      (1u << 0)
++#define PWRCTL_IO_SUCCESS       (1u << 2)
++#define RESET_ALL               (1u << 24)
++#define CTRL1_8BIT              (1u << 5)
++
++#define MMC_GO_IDLE             0
++#define MMC_SEND_OP_COND        1
++#define MMC_ALL_SEND_CID        2
++#define MMC_SET_RCA             3
++#define EMMC_RCA                1u
++#define OCR_BUSY                (1u << 31)
++#define OCR_ARG                 0x40ff8080u     /* sector mode, 2.7-3.6V + 1.7-1.95V */
++
++static void
++emmc_pwrctl_ack(const char *what)
++{
++	uint64_t dl = deadline_in(50 * NSEC_PER_MSEC);
++	uint32_t st = 0;
++	while (!(st = rd32(MSM_PWRCTL_STATUS)) && !timed_out(dl)) {
++	}
++	uint32_t ctl = 0;
++	if (st & (PWRCTL_BUS_ON | PWRCTL_BUS_OFF)) {
++		ctl |= PWRCTL_BUS_SUCCESS;
++	}
++	if (st & (PWRCTL_IO_LOW | PWRCTL_IO_HIGH)) {
++		ctl |= PWRCTL_IO_SUCCESS;
++	}
++	if (st) {
++		wr32(MSM_PWRCTL_CLEAR, st);
++		wr32(MSM_PWRCTL_CTL, ctl);
++	}
++	printf("GINKGO EMMC: %s: pwrctl status 0x%x -> ctl 0x%x\n", what, st, ctl);
++}
++
++/* SD clock = base / (2 * div) (div 0 = base); 10-bit divider (SDHCI v3+). */
++static void
++emmc_set_clock(uint32_t div)
++{
++	uint32_t v = rd32(SDHCI_CLK_TO_RST) & 0xffff0000u;
++	uint32_t clk = ((div & 0xff) << 8) | (((div >> 8) & 0x3) << 6) | CLK_INT_EN;
++	wr32(SDHCI_CLK_TO_RST, v | clk);
++	uint64_t dl = deadline_in(20 * NSEC_PER_MSEC);
++	while (!(rd32(SDHCI_CLK_TO_RST) & CLK_INT_STABLE) && !timed_out(dl)) {
++	}
++	wr32(SDHCI_CLK_TO_RST, v | clk | CLK_SD_EN);
++	delay(1000);
++}
 +
 +static int
-+emmc_wake_card(void)
++emmc_init_card(void)
 +{
-+	uint32_t clk = rd32(SDHCI_CLK_TO_RST);
-+	printf("GINKGO EMMC: ctrl1/pwr 0x%08x, ctrl2 0x%08x, clk/to/rst 0x%08x\n",
-+	    rd32(SDHCI_HOST_PWR), rd32(SDHCI_CTRL2), clk);
-+	if (!(clk & CLK_SD_EN)) {
-+		wr32(SDHCI_CLK_TO_RST, (clk & 0x00ffffffu) | CLK_INT_EN);
-+		uint64_t dl = deadline_in(20 * NSEC_PER_MSEC);
-+		while (!(rd32(SDHCI_CLK_TO_RST) & CLK_INT_STABLE) && !timed_out(dl)) {
-+		}
-+		wr32(SDHCI_CLK_TO_RST, (rd32(SDHCI_CLK_TO_RST) & 0x00ffffffu) | CLK_INT_EN | CLK_SD_EN);
-+		delay(1000);
-+		printf("GINKGO EMMC: SD clock enabled: clk/to/rst 0x%08x present 0x%08x\n",
-+		    rd32(SDHCI_CLK_TO_RST), rd32(SDHCI_PRESENT));
-+	}
-+	emmc_reset_cmd_data();
++	uint32_t caps = rd32(SDHCI_CAPS), base_mhz = (caps >> 8) & 0xff;
++	printf("GINKGO EMMC: caps 0x%08x caps2 0x%08x version 0x%x pwrctl st/mask/ctl 0x%x/0x%x/0x%x\n",
++	    caps, rd32(SDHCI_CAPS2), rd32(SDHCI_VERSION) >> 16, rd32(MSM_PWRCTL_STATUS),
++	    rd32(MSM_PWRCTL_MASK), rd32(MSM_PWRCTL_CTL));
 +
-+	static const uint32_t rcas[] = { 1, 2 };
-+	for (unsigned int i = 0; i < sizeof(rcas) / sizeof(rcas[0]); i++) {
-+		uint32_t r1 = 0;
-+		if (emmc_cmd(MMC_SEND_STATUS, rcas[i] << 16, CMD_RESP_48, NULL, 0, false, &r1) != 0) {
-+			printf("GINKGO EMMC: CMD13 rca %u: no answer\n", rcas[i]);
-+			continue;
-+		}
-+		uint32_t st = (r1 >> 9) & 0xf;
-+		printf("GINKGO EMMC: CMD13 rca %u: R1 0x%08x state %s\n", rcas[i], r1,
-+		    st < sizeof(mmc_states) / sizeof(mmc_states[0]) ? mmc_states[st] : "?");
-+		if (st == 3) {          /* stby: select it */
-+			int e = emmc_cmd(MMC_SELECT, rcas[i] << 16, CMD_RESP_48_BUSY, NULL, 0, false, &r1);
-+			printf("GINKGO EMMC: CMD7 select rca %u: %d (R1 0x%08x)\n", rcas[i], e, r1);
-+			return e;
-+		}
-+		if (st == 4) {          /* tran: ready for data commands */
-+			return 0;
-+		}
-+		printf("GINKGO EMMC: card state %u not handled\n", st);
-+		return ENXIO;
++	/* Reset everything, as Linux does at probe. */
++	wr32(SDHCI_CLK_TO_RST, rd32(SDHCI_CLK_TO_RST) | RESET_ALL);
++	uint64_t dl = deadline_in(100 * NSEC_PER_MSEC);
++	while ((rd32(SDHCI_CLK_TO_RST) & RESET_ALL) && !timed_out(dl)) {
 +	}
-+	return ENXIO;
++	emmc_pwrctl_ack("reset");
++	wr32(SDHCI_SIGNAL_ENABLE, 0);
++	wr32(SDHCI_INT_ENABLE, 0xffff00ffu);
++	wr32(SDHCI_INT_STATUS, 0xffffffffu);
++
++	/* Bus power on (VDD 3.0 V select; sdhci-msm ignores the voltage field). */
++	wr32(SDHCI_HOST_PWR, (rd32(SDHCI_HOST_PWR) & ~0xff00u) | ((0x6u << 1 | 1u) << 8));
++	emmc_pwrctl_ack("bus on");
++	delay(10000);
++
++	/* Identification clock: the largest divider (base/2046), well under 400 kHz. */
++	emmc_set_clock(0x3ff);
++	wr32(SDHCI_CLK_TO_RST, (rd32(SDHCI_CLK_TO_RST) & ~0x000f0000u) | (0xeu << 16)); /* max data timeout */
++	printf("GINKGO EMMC: powered, ident clock: ctrl1/pwr 0x%08x clk 0x%08x present 0x%08x (base %u MHz)\n",
++	    rd32(SDHCI_HOST_PWR), rd32(SDHCI_CLK_TO_RST), rd32(SDHCI_PRESENT), base_mhz);
++	delay(2000);
++
++	uint32_t r = 0;
++	int error = emmc_cmd(MMC_GO_IDLE, 0, CMD_RESP_NONE, NULL, 0, false, NULL);
++	printf("GINKGO EMMC: CMD0: %d\n", error);
++	delay(2000);
++	uint64_t op_dl = deadline_in(2 * NSEC_PER_SEC);
++	do {
++		error = emmc_cmd(MMC_SEND_OP_COND, OCR_ARG, CMD_RESP_48_RAW, NULL, 0, false, &r);
++		if (error || (r & OCR_BUSY)) {
++			break;
++		}
++		delay(10000);
++	} while (!timed_out(op_dl));
++	printf("GINKGO EMMC: CMD1: %d OCR 0x%08x\n", error, r);
++	if (error || !(r & OCR_BUSY)) {
++		return error ? error : ETIMEDOUT;
++	}
++	error = emmc_cmd(MMC_ALL_SEND_CID, 0, CMD_RESP_136, NULL, 0, false, &r);
++	printf("GINKGO EMMC: CMD2: %d CID[127:96..] 0x%08x\n", error, r);
++	if (error) {
++		return error;
++	}
++	error = emmc_cmd(MMC_SET_RCA, EMMC_RCA << 16, CMD_RESP_48, NULL, 0, false, &r);
++	printf("GINKGO EMMC: CMD3 rca %u: %d R1 0x%08x\n", EMMC_RCA, error, r);
++	if (error) {
++		return error;
++	}
++	error = emmc_cmd(MMC_SELECT, EMMC_RCA << 16, CMD_RESP_48_BUSY, NULL, 0, false, &r);
++	printf("GINKGO EMMC: CMD7: %d R1 0x%08x\n", error, r);
++	if (error) {
++		return error;
++	}
++
++	/* Transfer clock: legacy timing (<= 26 MHz) unless the base is unknown. */
++	uint32_t div = base_mhz ? (base_mhz + 2 * 25 - 1) / (2 * 25) : 8;
++	emmc_set_clock(div);
++	/* 8-bit bus: EXT_CSD[183] BUS_WIDTH = 2, then the host. */
++	error = emmc_cmd(MMC_SWITCH, (3u << 24) | (183u << 16) | (2u << 8), CMD_RESP_48_BUSY,
++	    NULL, 0, false, &r);
++	if (!error) {
++		wr32(SDHCI_HOST_PWR, rd32(SDHCI_HOST_PWR) | CTRL1_8BIT);
++	}
++	printf("GINKGO EMMC: 8-bit bus: %d, clock div %u: ctrl1/pwr 0x%08x clk 0x%08x\n",
++	    error, div, rd32(SDHCI_HOST_PWR), rd32(SDHCI_CLK_TO_RST));
++	return 0;               /* a failed bus-width switch still leaves a working 1-bit bus */
 +}
 +
 +/* EXT_CSD: card size and the selected hardware partition; select the user area. */
@@ -368,7 +467,7 @@ index 0000000..30c1b2c
 +emmc_check_card(void)
 +{
 +	uint32_t r1 = 0;
-+	int error = emmc_wake_card();
++	int error = emmc_init_card();
 +	if (error) {
 +		return error;
 +	}
