@@ -850,17 +850,17 @@ index 0000000..ba9dfc0
 +#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/dev/ginkgo_touch.c b/bsd/dev/ginkgo_touch.c
 new file mode 100644
-index 0000000..fff2ffa
+index 0000000..e26b1d9
 --- /dev/null
 +++ b/bsd/dev/ginkgo_touch.c
-@@ -0,0 +1,719 @@
+@@ -0,0 +1,787 @@
 +/*
 + * GINKGO touchscreen: Novatek NT36672A on SPI (Redmi Note 8, tianma panel).
 + *
 + * Hardware (live FDT, ginkgo-trinket-touchscreen.dtsi):
 + *   QUPv3 wrapper 0 SE2 "spi@4a88000" (GENI, SPI firmware loaded by TZ),
-+ *   pins GPIO6-9 function qup02, touch on CS0, SPI mode 0, spi-cs-high,
-+ *   TP_RST GPIO87 (held high, never pulsed: TDDI), IRQ GPIO88 (polled instead).
++ *   pins GPIO6-9 function qup02, touch on CS0, SPI mode 0, DT spi-cs-high (dropped by the driver: CS is active low),
++ *   TP_RST GPIO87 (left alone like Android: TDDI), IRQ GPIO88 (polled instead).
 + *   GCC 0x1400000: QUP wrap0 clocks are votes in APCS_CLOCK_BRANCH_ENA_VOTE
 + *   (0x7900c: m_ahb 6, s_ahb 7, core 8, core_2x 9, s2 12); S2 RCG 0x1f3a8.
 + *
@@ -872,8 +872,8 @@ index 0000000..fff2ffa
 + * (sweet_hid_touch, panel pixels 1080x2340).
 + *
 + * MMIO writes: one GCC vote register (OR), the S2 RCG (XO / 1, as sweet does
-+ * for its SE7), TLMM config/io of GPIO6-9 and GPIO87, and the SE2 registers.
-+ * Boot-args: ginkgotouch=0 disables, ginkgotouch_cs=0 selects an active-low
++ * for its SE7), TLMM config/io of GPIO6-9 (GPIO87 only with ginkgotouch_rst), and the SE2 registers.
++ * Boot-args: ginkgotouch=0 disables, ginkgotouch_cs=1 tries an active-high
 + * chip select, ginkgotouch_div=N sets the SPI clock divider (19.2 MHz / N).
 + */
 +#if defined(ARM64_BOARD_CONFIG_GINKGO)
@@ -1083,6 +1083,17 @@ index 0000000..fff2ffa
 +
 +/* ---- GENI SPI (FIFO mode, polled) ---- */
 +
++static uint32_t gt_cs_high;
++
++static void
++gt_spi_mode(uint32_t cs_high, unsigned mode)
++{
++	gt_cs_high = cs_high;
++	wr(gt.se, SE_SPI_CPHA, mode & 1u);
++	wr(gt.se, SE_SPI_CPOL, (mode >> 1) & 1u);
++	wr(gt.se, SE_SPI_DEMUX_OUTPUT_INV, cs_high ? 1u : 0u);
++}
++
 +static bool
 +gt_spi_init(void)
 +{
@@ -1099,7 +1110,8 @@ index 0000000..fff2ffa
 +		printf("GINKGO TOUCH: SE2 is not a usable SPI engine (need proto 1 = SPI, 32-bit FIFO)\n");
 +		return false;
 +	}
-+	uint32_t cs_high = 1, div = 3;  /* 19.2 MHz / 3 = 6.4 MHz (DT max 8 MHz) */
++	/* nt36xxx_spi sets client->mode = SPI_MODE_0, which drops the DT's spi-cs-high */
++	uint32_t cs_high = 0, div = 3;  /* 19.2 MHz / 3 = 6.4 MHz (DT max 8 MHz) */
 +	PE_parse_boot_argn("ginkgotouch_cs", &cs_high, sizeof(cs_high));
 +	PE_parse_boot_argn("ginkgotouch_div", &div, sizeof(div));
 +	if (div < 1 || div > 0xfff) {
@@ -1120,10 +1132,8 @@ index 0000000..fff2ffa
 +	wr(gt.se, GENI_SER_M_CLK_CFG, (div << 4) | 1u);
 +	wr(gt.se, GENI_SER_S_CLK_CFG, (div << 4) | 1u);
 +	wr(gt.se, SE_SPI_LOOPBACK, 0);
-+	wr(gt.se, SE_SPI_CPHA, 0);
-+	wr(gt.se, SE_SPI_CPOL, 0);
 +	wr(gt.se, SE_SPI_DEMUX_SEL, 0);
-+	wr(gt.se, SE_SPI_DEMUX_OUTPUT_INV, cs_high ? 1u : 0u);
++	gt_spi_mode(cs_high, 0);
 +	wr(gt.se, SE_SPI_TRANS_CFG, 0);         /* keep CS asserted for the whole transfer */
 +	wr(gt.se, SE_SPI_WORD_LEN, 8u - 4u);
 +	wr(gt.se, SE_SPI_PRE_POST_DLY, 0);
@@ -1137,7 +1147,7 @@ index 0000000..fff2ffa
 +	wr(gt.se, SE_GENI_RX_WATERMARK, 0);
 +	wr(gt.se, SE_GENI_RX_RFR_WM, gt.rx_depth - 2u);
 +	wr(gt.se, SE_GENI_M_IRQ_EN, M_CMD_DONE | M_ERRORS | M_RX_WM | M_RX_LAST | M_TX_WM);
-+	printf("GINKGO TOUCH: SPI mode 0, %u Hz, cs %s, packing 0x%x/0x%x\n",
++	printf("GINKGO TOUCH: SPI %u Hz, first try cs %s mode 0, packing 0x%x/0x%x\n",
 +	    19200000u / div, cs_high ? "active-high" : "active-low",
 +	    rd(gt.se, SE_GENI_TX_PACKING_CFG0), rd(gt.se, SE_GENI_TX_PACKING_CFG1));
 +	return true;
@@ -1266,21 +1276,71 @@ index 0000000..fff2ffa
 +	(void)nvt_write_addr(NVT_SPI_RD_FAST_ADDR, 0x00);
 +}
 +
++/* nvt_eng_reset: before TP_RESX high in nvt_ts_probe */
++static void
++nvt_eng_reset(void)
++{
++	(void)nvt_write_addr(0x7FFF80u, 0x5a);
++	delay(1000);
++}
++
++/* One nvt_ts_check_chip_ver_trim round; the verdict is spelled out (camera-readable). */
++static int
++nvt_check_chip_once(unsigned tries, const char *tag)
++{
++	uint8_t b[8] = { 0 };
++	int e = 0;
++	const char *v = "OTHER";
++	for (unsigned retry = 0; retry < tries; retry++) {
++		nvt_bootloader_reset();
++		bzero(b, sizeof(b));
++		b[0] = 0x4e;
++		nvt_set_page(0x1F600);
++		e = nvt_read(b, 7);
++		/* NT36672A trim ids: xx ff ff 72|82|25 66|65 03 */
++		if (!e && b[6] == 0x03 && (b[5] == 0x66 || b[5] == 0x65)) {
++			v = "NT36672A";
++			break;
++		}
++		unsigned z = 0, f = 0;
++		for (int i = 1; i <= 6; i++) {
++			z += b[i] == 0x00;
++			f += b[i] == 0xff;
++		}
++		v = e ? "SPI-ERROR" : z == 6 ? "ALL-ZERO" : f == 6 ? "ALL-FF" : "OTHER";
++		gt_sleep_ms(10);
++	}
++	printf("GINKGO TOUCH: %s -> %s  [%02x %02x %02x %02x %02x %02x] (%d)\n", tag, v,
++	    b[1], b[2], b[3], b[4], b[5], b[6], e);
++	return v[0] == 'N' ? 0 : ENODEV;
++}
++
 +static int
 +nvt_check_chip(void)
 +{
-+	for (int retry = 0; retry < 5; retry++) {
-+		nvt_bootloader_reset();
-+		uint8_t b[8] = { 0x4e };
-+		nvt_set_page(0x1F600);
-+		int e = nvt_read(b, 7);
-+		printf("GINKGO TOUCH: chip id %02x %02x %02x %02x %02x %02x (%d)\n",
-+		    b[1], b[2], b[3], b[4], b[5], b[6], e);
-+		/* NT36672A trim ids: xx ff ff 72|82|25 66|65 03 */
-+		if (!e && b[6] == 0x03 && (b[5] == 0x66 || b[5] == 0x65)) {
-+			return 0;
++	static const char *const tags[2][4] = {
++		{ "cs LOW mode 0", "cs LOW mode 1", "cs LOW mode 2", "cs LOW mode 3" },
++		{ "cs HIGH mode 0", "cs HIGH mode 1", "cs HIGH mode 2", "cs HIGH mode 3" },
++	};
++	uint32_t first = gt_cs_high ? 1u : 0u;
++	nvt_eng_reset();
++	gt_sleep_ms(10);
++	if (nvt_check_chip_once(5, tags[first][0]) == 0) {
++		return 0;
++	}
++	/* Diagnostic sweep: other chip-select polarity and SPI modes. */
++	for (unsigned c = 0; c < 2; c++) {
++		uint32_t cs = c == 0 ? first : !first;
++		for (unsigned m = 0; m < 4; m++) {
++			if (c == 0 && m == 0) {
++				continue;
++			}
++			gt_spi_mode(cs, m);
++			nvt_eng_reset();
++			if (nvt_check_chip_once(2, tags[cs][m]) == 0) {
++				return 0;
++			}
 +		}
-+		gt_sleep_ms(10);
 +	}
 +	return ENODEV;
 +}
@@ -1480,16 +1540,24 @@ index 0000000..fff2ffa
 +gt_thread(__unused void *arg, __unused wait_result_t wr_)
 +{
 +	/*
-+	 * NT36672A is a TDDI (display + touch in one IC): like Android
-+	 * (NVT_TOUCH_SUPPORT_HW_RST 0) only drive TP_RST high, never pulse it;
-+	 * the touch MCU is reset through SWRST_N8 (nvt_bootloader_reset).
++	 * NT36672A is a TDDI (display + touch in one IC). Android's nt36xxx_spi
++	 * is built with NVT_TOUCH_SUPPORT_HW_RST 0 and never touches TP_RST
++	 * (GPIO87), so by default neither do we; ginkgotouch_rst=1 drives it
++	 * high, =2 low. The touch MCU is reset through SWRST_N8 instead.
 +	 */
-+	gt_gpio(GPIO_RESET, 0, 0, 1, true, true);
++	uint32_t rst = 0;
++	PE_parse_boot_argn("ginkgotouch_rst", &rst, sizeof(rst));
++	uint32_t cfg87 = rd(gt.tlmm, GPIO_CFG(GPIO_RESET)), io87 = rd(gt.tlmm, GPIO_IO(GPIO_RESET));
++	printf("GINKGO TOUCH: TP_RST gpio87 cfg 0x%x io 0x%x (%s, level %s), rst mode %u\n", cfg87, io87,
++	    (cfg87 & 0x200u) ? "OUTPUT" : "INPUT", (io87 & 1u) ? "HIGH" : "LOW", rst);
++	if (rst == 1 || rst == 2) {
++		gt_gpio(GPIO_RESET, 0, 0, 1, true, rst == 1);
++	}
 +	gt_sleep_ms(20);
 +
 +	int e = nvt_check_chip();
 +	if (e) {
-+		printf("GINKGO TOUCH: no NT36672A answered (try ginkgotouch_cs=0); stopping\n");
++		printf("GINKGO TOUCH: NO CHIP in any cs/mode; stopping\n");
 +		thread_terminate(current_thread());
 +	}
 +	uint64_t t0 = mach_absolute_time(), ns;
