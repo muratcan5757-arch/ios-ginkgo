@@ -281,6 +281,13 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
     # Identity of the iPhone X whose userland runs here: compatible[0] is
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
+    # ginkgo: bsd/dev/ginkgo_emmc.c drives sdhc_1 (absolute physical reg, hc_mem).
+    emmc = node('ginkgo-emmc', [
+        ph(),
+        ('compatible', cstr('qcom,sdhci-msm-v5')),
+        ('reg', u64(0x04744000, 0x1000)),
+    ])
+    storage = [] if qemu else ([emmc] if ginkgo else [ufs])
     # ginkgo keeps 'xiaomi,sweet' too: the GINKGO kernel reuses SweetPlatformExpert.
     board_compat = (cstr(GINKGO['compatible'][0]) + cstr('xiaomi,sweet') + cstr(GINKGO['compatible'][1])
                     if ginkgo else cstr('xiaomi,sweet') + cstr('qcom,sm7150'))
@@ -293,8 +300,7 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    # ginkgo: eMMC (sdhci@4744000), not UFS; no storage node until its driver exists.
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if (qemu or ginkgo) else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + storage)
 
 
 if __name__ == '__main__':

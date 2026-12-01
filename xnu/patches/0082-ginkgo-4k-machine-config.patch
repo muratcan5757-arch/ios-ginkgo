@@ -11,6 +11,674 @@ index f2d8bf8..59e8af7 100644
  SWEET_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/sweet_libpthread
  SWEET_PTHREAD_INC = -I$(SWEET_PTHREAD_ROOT) -I$(SWEET_PTHREAD_ROOT)/private -I$(SWEET_PTHREAD_ROOT)/include
  sweet_pthread_init.o_INCFLAGS = $(SWEET_PTHREAD_INC)
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..9679c86 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/ginkgo_emmc.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/ginkgo_emmc.c b/bsd/dev/ginkgo_emmc.c
+new file mode 100644
+index 0000000..8c33432
+--- /dev/null
++++ b/bsd/dev/ginkgo_emmc.c
+@@ -0,0 +1,650 @@
++/*
++ * GINKGO internal eMMC root device (Redmi Note 8, SM6125 sdhc_1 @ 0x4744000,
++ * "qcom,sdhci-msm-v5", 8-bit eMMC).
++ *
++ * ABL loaded our boot image from this eMMC, so the host is powered, clocked
++ * and tuned and the card is selected in transfer state. This driver keeps
++ * that state (no reset, no re-init) and talks to the standard SDHCI register
++ * block with polled PIO through the buffer data port: no DMA, so no bounce
++ * buffers, cache maintenance or 32-bit address limits. Commands go one at a
++ * time under a mutex.
++ *
++ * It makes sure the user data area is selected (EXT_CSD PARTITION_CONFIG,
++ * CMD6 if ABL left a boot partition selected; not persistent), finds one GPT
++ * partition by name (boot-arg emmcroot=, default "userdata") and exposes it
++ * as the BSD disk emmcroot0 (remmcroot0) with 512-byte sectors. Root on it
++ * with rd=emmcroot0.
++ *
++ * Writes are refused unless boot-arg emmcrw=1 is set, and every write is
++ * checked against the partition bounds again right before it is issued.
++ * Boot-arg emmctest=1 lists the GPT partitions at IOFindBSDRoot time without
++ * changing the root device (read-only bring-up check).
++ */
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/* Standard SDHCI registers (SD Host Controller Spec 3.0/4.x) */
++#define SDHCI_ARG2              0x00
++#define SDHCI_BLOCK             0x04    /* [15:0] block size, [31:16] block count */
++#define SDHCI_ARG               0x08
++#define SDHCI_XFER_CMD          0x0c    /* [15:0] transfer mode, [31:16] command */
++#define SDHCI_RESP0             0x10
++#define SDHCI_BUFFER            0x20
++#define SDHCI_PRESENT           0x24
++#define SDHCI_CLK_TO_RST        0x2c    /* [15:0] clock, [23:16] timeout, [31:24] sw reset */
++#define SDHCI_INT_STATUS        0x30    /* [15:0] normal, [31:16] error */
++#define SDHCI_INT_ENABLE        0x34    /* status enable */
++#define SDHCI_SIGNAL_ENABLE     0x38
++#define SDHCI_CAPS              0x40
++#define SDHCI_VERSION           0xfc    /* [31:16] host version */
++
++#define PRESENT_CMD_INHIBIT     (1u << 0)
++#define PRESENT_DAT_INHIBIT     (1u << 1)
++#define PRESENT_DAT0            (1u << 20)
++
++#define INT_CMD_DONE            (1u << 0)
++#define INT_XFER_DONE           (1u << 1)
++#define INT_BUF_WRITE           (1u << 4)
++#define INT_BUF_READ            (1u << 5)
++#define INT_ERROR               (1u << 15)
++#define INT_ERR_MASK            0xffff0000u
++
++#define XFER_BLKCNT_EN          (1u << 1)
++#define XFER_AUTO_CMD12         (1u << 2)
++#define XFER_READ               (1u << 4)
++#define XFER_MULTI              (1u << 5)
++
++#define CMD_RESP_NONE           0x0u
++#define CMD_RESP_48             0x2u
++#define CMD_RESP_48_BUSY        0x3u
++#define CMD_CRC                 (1u << 3)
++#define CMD_INDEX               (1u << 4)
++#define CMD_DATA                (1u << 5)
++
++#define RESET_CMD               (1u << 25)
++#define RESET_DATA              (1u << 26)
++
++#define MMC_SWITCH              6
++#define MMC_SEND_EXT_CSD        8
++#define MMC_READ_SINGLE         17
++#define MMC_READ_MULTI          18
++#define MMC_WRITE_SINGLE        24
++#define MMC_WRITE_MULTI         25
++
++#define EXT_CSD_PART_CONFIG     179
++#define EXT_CSD_SEC_COUNT       212
++
++#define SECTOR                  512u
++#define MAX_BLOCKS              256u            /* 128 KiB per command */
++#define CMD_TIMEOUT_NS          (2ull * NSEC_PER_SEC)
++#define XFER_TIMEOUT_NS         (10ull * NSEC_PER_SEC)
++
++static struct {
++	vm_offset_t regs;
++	uint64_t first_sector, nsectors;        /* partition, in 512-byte sectors */
++	uint64_t card_sectors;
++	uint8_t part_config;
++	bool writable;                          /* boot-arg emmcrw=1 */
++	bool ready;
++	int bmajor, cmajor;
++	dev_t bdev;
++	char name[37];
++} ge;
++
++static LCK_GRP_DECLARE(ginkgo_emmc_grp, "ginkgo_emmc");
++static LCK_MTX_DECLARE(ginkgo_emmc_lock, &ginkgo_emmc_grp);
++
++static inline uint32_t
++rd32(uint32_t off)
++{
++	return *(volatile uint32_t *)(ge.regs + off);
++}
++
++static inline void
++wr32(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(ge.regs + off) = v;
++}
++
++static bool
++timed_out(uint64_t deadline)
++{
++	return mach_absolute_time() > deadline;
++}
++
++static uint64_t
++deadline_in(uint64_t ns)
++{
++	uint64_t d;
++	nanoseconds_to_deadline(ns, &d);
++	return d;
++}
++
++static void
++emmc_reset_cmd_data(void)
++{
++	uint32_t v = rd32(SDHCI_CLK_TO_RST);
++	wr32(SDHCI_CLK_TO_RST, v | RESET_CMD | RESET_DATA);
++	uint64_t dl = deadline_in(100 * NSEC_PER_MSEC);
++	while ((rd32(SDHCI_CLK_TO_RST) & (RESET_CMD | RESET_DATA)) && !timed_out(dl)) {
++	}
++	wr32(SDHCI_INT_STATUS, 0xffffffffu);
++}
++
++/* Wait for bits in INT_STATUS; returns them (and clears them) or an error. */
++static int
++emmc_wait_int(uint32_t want, uint64_t timeout_ns, uint32_t *status_out)
++{
++	uint64_t dl = deadline_in(timeout_ns);
++	for (;;) {
++		uint32_t s = rd32(SDHCI_INT_STATUS);
++		if (s & (INT_ERROR | INT_ERR_MASK)) {
++			wr32(SDHCI_INT_STATUS, s);
++			printf("GINKGO EMMC: error status 0x%08x (waiting for 0x%x)\n", s, want);
++			emmc_reset_cmd_data();
++			return EIO;
++		}
++		if (s & want) {
++			wr32(SDHCI_INT_STATUS, s & want);
++			if (status_out) {
++				*status_out = s;
++			}
++			return 0;
++		}
++		if (timed_out(dl)) {
++			printf("GINKGO EMMC: timeout waiting for 0x%x (status 0x%08x present 0x%08x)\n",
++			    want, s, rd32(SDHCI_PRESENT));
++			emmc_reset_cmd_data();
++			return ETIMEDOUT;
++		}
++	}
++}
++
++/*
++ * One command. Data commands move `blocks` x 512 bytes through `buf` by PIO
++ * (multi-block ones with auto CMD12).
++ */
++static int
++emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp_flags, void *buf, uint32_t blocks,
++    bool write, uint32_t *resp)
++{
++	bool data = buf != NULL && blocks > 0;
++	uint32_t inhibit = PRESENT_CMD_INHIBIT | (data || resp_flags == CMD_RESP_48_BUSY ? PRESENT_DAT_INHIBIT : 0);
++	uint64_t dl = deadline_in(CMD_TIMEOUT_NS);
++	while (rd32(SDHCI_PRESENT) & inhibit) {
++		if (timed_out(dl)) {
++			printf("GINKGO EMMC: CMD%u: host busy (present 0x%08x)\n", idx, rd32(SDHCI_PRESENT));
++			emmc_reset_cmd_data();
++			return EBUSY;
++		}
++	}
++	wr32(SDHCI_INT_STATUS, 0xffffffffu);
++
++	uint32_t xfer = 0;
++	if (data) {
++		wr32(SDHCI_BLOCK, (blocks << 16) | SECTOR);
++		xfer = XFER_BLKCNT_EN | (write ? 0 : XFER_READ);
++		if (blocks > 1) {
++			xfer |= XFER_MULTI | XFER_AUTO_CMD12;
++		}
++	}
++	wr32(SDHCI_ARG, arg);
++	uint32_t cmd = (idx << 8) | resp_flags | (data ? CMD_DATA : 0);
++	if (resp_flags != CMD_RESP_NONE) {
++		cmd |= CMD_CRC | CMD_INDEX;
++	}
++	wr32(SDHCI_XFER_CMD, (cmd << 16) | xfer);   /* writing the command starts it */
++
++	int error = emmc_wait_int(INT_CMD_DONE, CMD_TIMEOUT_NS, NULL);
++	if (error) {
++		printf("GINKGO EMMC: CMD%u arg 0x%x failed\n", idx, arg);
++		return error;
++	}
++	if (resp) {
++		*resp = rd32(SDHCI_RESP0);
++	}
++	if (data) {
++		uint32_t *p = buf;
++		for (uint32_t b = 0; b < blocks; b++) {
++			error = emmc_wait_int(write ? INT_BUF_WRITE : INT_BUF_READ, XFER_TIMEOUT_NS, NULL);
++			if (error) {
++				printf("GINKGO EMMC: CMD%u block %u/%u failed\n", idx, b, blocks);
++				return error;
++			}
++			for (uint32_t w = 0; w < SECTOR / 4; w++) {
++				if (write) {
++					wr32(SDHCI_BUFFER, *p++);
++				} else {
++					*p++ = rd32(SDHCI_BUFFER);
++				}
++			}
++		}
++	}
++	if (data || resp_flags == CMD_RESP_48_BUSY) {
++		error = emmc_wait_int(INT_XFER_DONE, XFER_TIMEOUT_NS, NULL);
++		if (error) {
++			printf("GINKGO EMMC: CMD%u transfer did not complete\n", idx);
++		}
++	}
++	return error;
++}
++
++static int
++emmc_read(uint64_t sector, uint32_t count, void *buf)
++{
++	if (sector > UINT32_MAX || count == 0 || count > MAX_BLOCKS) {
++		return EINVAL;
++	}
++	return emmc_cmd(count > 1 ? MMC_READ_MULTI : MMC_READ_SINGLE, (uint32_t)sector,
++	           CMD_RESP_48, buf, count, false, NULL);
++}
++
++/* The only place data goes out: the range must lie inside the partition. */
++static int
++emmc_write(uint64_t sector, uint32_t count, void *buf)
++{
++	if (!ge.writable || !ge.nsectors || count == 0 || count > MAX_BLOCKS ||
++	    sector < ge.first_sector || sector - ge.first_sector >= ge.nsectors ||
++	    count > ge.nsectors - (sector - ge.first_sector) || sector + count - 1 > UINT32_MAX) {
++		printf("GINKGO EMMC: refusing write of %u sectors at 0x%llx\n", count, sector);
++		return EPERM;
++	}
++	return emmc_cmd(count > 1 ? MMC_WRITE_MULTI : MMC_WRITE_SINGLE, (uint32_t)sector,
++	           CMD_RESP_48, buf, count, true, NULL);
++}
++
++static uint8_t emmc_buf[MAX_BLOCKS * SECTOR] __attribute__((aligned(64)));
++
++/* EXT_CSD: card size and the selected hardware partition; select the user area. */
++static int
++emmc_check_card(void)
++{
++	uint32_t r1 = 0;
++	int error = emmc_cmd(MMC_SEND_EXT_CSD, 0, CMD_RESP_48, emmc_buf, 1, false, &r1);
++	if (error) {
++		return error;
++	}
++	ge.part_config = emmc_buf[EXT_CSD_PART_CONFIG];
++	ge.card_sectors = (uint64_t)emmc_buf[EXT_CSD_SEC_COUNT] |
++	    (uint64_t)emmc_buf[EXT_CSD_SEC_COUNT + 1] << 8 |
++	    (uint64_t)emmc_buf[EXT_CSD_SEC_COUNT + 2] << 16 |
++	    (uint64_t)emmc_buf[EXT_CSD_SEC_COUNT + 3] << 24;
++	printf("GINKGO EMMC: host v%u caps 0x%08x, card %llu MiB, EXT_CSD rev %u, "
++	    "PARTITION_CONFIG 0x%02x, R1 0x%08x\n",
++	    (rd32(SDHCI_VERSION) >> 16) & 0xff, rd32(SDHCI_CAPS),
++	    ge.card_sectors * SECTOR >> 20, emmc_buf[192], ge.part_config, r1);
++	if (ge.part_config & 7) {
++		/* CMD6 WRITE_BYTE (access 3) index 179: PARTITION_ACCESS = user area */
++		uint8_t value = ge.part_config & ~7;
++		uint32_t arg = (3u << 24) | (EXT_CSD_PART_CONFIG << 16) | ((uint32_t)value << 8);
++		error = emmc_cmd(MMC_SWITCH, arg, CMD_RESP_48_BUSY, NULL, 0, false, NULL);
++		printf("GINKGO EMMC: selected the user area (0x%02x -> 0x%02x): %d\n",
++		    ge.part_config, value, error);
++	}
++	return error;
++}
++
++/* GPT in the user area; fills ge.first_sector/nsectors for `want` (or lists all). */
++static int
++emmc_gpt(const char *want, bool list)
++{
++	int error = emmc_read(1, 1, emmc_buf);
++	if (error) {
++		return error;
++	}
++	if (memcmp(emmc_buf, "EFI PART", 8) != 0) {
++		printf("GINKGO EMMC: no GPT header at LBA 1\n");
++		return ENXIO;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, emmc_buf + 72, 8);
++	memcpy(&nent, emmc_buf + 80, 4);
++	memcpy(&esz, emmc_buf + 84, 4);
++	if (esz != 128 || nent == 0 || nent > 256) {
++		printf("GINKGO EMMC: unsupported GPT entries %u x %u\n", nent, esz);
++		return ENXIO;
++	}
++	bool found = false;
++	for (uint32_t i = 0; i < nent; i++) {
++		if (i % (SECTOR / esz) == 0) {
++			error = emmc_read(entry_lba + i / (SECTOR / esz), 1, emmc_buf);
++			if (error) {
++				return error;
++			}
++		}
++		const uint8_t *e = emmc_buf + (i % (SECTOR / esz)) * esz;
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (first == 0 && last == 0) {
++			continue;
++		}
++		char name[37];
++		unsigned c;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (list) {
++			printf("GINKGO EMMC: p%u %-12s first 0x%llx, %llu MiB\n",
++			    i + 1, name, first, (last - first + 1) * SECTOR >> 20);
++		}
++		if (want && !found && strcmp(name, want) == 0 && last >= first) {
++			ge.first_sector = first;
++			ge.nsectors = last - first + 1;
++			strlcpy(ge.name, name, sizeof(ge.name));
++			found = true;
++		}
++	}
++	if (want && !found) {
++		printf("GINKGO EMMC: no GPT partition named \"%s\"\n", want);
++		return ENOENT;
++	}
++	return 0;
++}
++
++/* ---- BSD block/char device ---- */
++
++static int
++ginkgo_emmc_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!ge.ready) {
++		return ENXIO;
++	}
++	return ((flags & FWRITE) && !ge.writable) ? EROFS : 0;
++}
++
++static int
++ginkgo_emmc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++ginkgo_emmc_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * SECTOR;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = ge.nsectors * SECTOR;
++	bool rd = buf_flags(bp) & B_READ;
++
++	buf_setresid(bp, count);
++	if (!rd && !ge.writable) {
++		error = EROFS;
++		goto done;
++	}
++	if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++
++	lck_mtx_lock(&ginkgo_emmc_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t sector = pos / SECTOR;
++		uint32_t skip = (uint32_t)(pos % SECTOR);
++		uint32_t want = MIN(count - done, (uint32_t)sizeof(emmc_buf) - skip);
++		uint32_t n = (skip + want + SECTOR - 1) / SECTOR;
++		if (rd) {
++			error = emmc_read(ge.first_sector + sector, n, emmc_buf);
++			if (!error) {
++				memcpy(vaddr + done, emmc_buf + skip, want);
++			}
++		} else {
++			if (skip || (want % SECTOR)) {
++				error = emmc_read(ge.first_sector + sector, n, emmc_buf);
++			}
++			if (!error) {
++				memcpy(emmc_buf + skip, vaddr + done, want);
++				error = emmc_write(ge.first_sector + sector, n, emmc_buf);
++			}
++		}
++		if (error) {
++			break;
++		}
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&ginkgo_emmc_lock);
++	buf_unmap(bp);
++
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++ginkgo_emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, __unused int is_char)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = SECTOR;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		return (*f == SECTOR) ? 0 : EINVAL;
++	case DKIOCGETBLOCKCOUNT:
++		*o = ge.nsectors;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = ge.writable;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		return 0;               /* every write completes before it returns */
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = MAX_BLOCKS;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = ge.writable ? MAX_BLOCKS : 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++ginkgo_emmc_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return ginkgo_emmc_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++ginkgo_emmc_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return ginkgo_emmc_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++ginkgo_emmc_psize(__unused dev_t dev)
++{
++	return ge.ready ? (int)MIN(ge.nsectors, INT_MAX) : -1;
++}
++
++static int
++ginkgo_emmc_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(ginkgo_emmc_strategy, NULL, dev, B_READ, minphys, uio, SECTOR);
++}
++
++static int
++ginkgo_emmc_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!ge.writable) {
++		return EROFS;
++	}
++	return physio(ginkgo_emmc_strategy, NULL, dev, B_WRITE, minphys, uio, SECTOR);
++}
++
++static const struct bdevsw ginkgo_emmc_bdevsw = {
++	.d_open     = ginkgo_emmc_open,
++	.d_close    = ginkgo_emmc_close,
++	.d_strategy = ginkgo_emmc_strategy,
++	.d_ioctl    = ginkgo_emmc_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = ginkgo_emmc_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw ginkgo_emmc_cdevsw = {
++	.d_open       = ginkgo_emmc_open,
++	.d_close      = ginkgo_emmc_close,
++	.d_read       = ginkgo_emmc_read,
++	.d_write      = ginkgo_emmc_write,
++	.d_ioctl      = ginkgo_emmc_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static int
++ginkgo_emmc_probe(void)
++{
++	DTEntry node;
++	uintptr_t const *reg = NULL;
++	unsigned int size = 0;
++
++	if (ge.regs) {
++		return 0;
++	}
++	if (SecureDTLookupEntry(NULL, "/ginkgo-emmc", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++	    size < 2 * sizeof(uintptr_t)) {
++		printf("GINKGO EMMC: no /ginkgo-emmc node in the device tree\n");
++		return ENXIO;
++	}
++	ge.regs = ml_io_map(reg[0], reg[1]);
++	if (!ge.regs) {
++		return ENOMEM;
++	}
++	/* Polled: latch every status, signal none. Keep ABL's clock/timeout/bus setup. */
++	wr32(SDHCI_SIGNAL_ENABLE, 0);
++	wr32(SDHCI_INT_ENABLE, 0xffff00ffu & ~(1u << 8));       /* no card-interrupt status */
++	wr32(SDHCI_INT_STATUS, 0xffffffffu);
++	printf("GINKGO EMMC: host at 0x%lx, present 0x%08x, clk/to/rst 0x%08x\n",
++	    (unsigned long)reg[0], rd32(SDHCI_PRESENT), rd32(SDHCI_CLK_TO_RST));
++	return emmc_check_card();
++}
++
++/* Read-only bring-up check (boot-arg emmctest=1): list the GPT, read a few sectors. */
++void ginkgo_emmc_selftest(void);
++void
++ginkgo_emmc_selftest(void)
++{
++	lck_mtx_lock(&ginkgo_emmc_lock);
++	int error = ginkgo_emmc_probe();
++	if (!error) {
++		error = emmc_gpt("userdata", true);
++	}
++	if (!error) {
++		uint64_t t0 = mach_absolute_time(), ns;
++		for (int i = 0; i < 64 && !error; i++) {        /* 64 x 128 KiB = 8 MiB */
++			error = emmc_read(ge.first_sector + (uint64_t)i * MAX_BLOCKS, MAX_BLOCKS, emmc_buf);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		printf("GINKGO EMMC: read 8 MiB of userdata in %llu ms (%d); first bytes %02x %02x %02x %02x\n",
++		    ns / NSEC_PER_MSEC, error, emmc_buf[0], emmc_buf[1], emmc_buf[2], emmc_buf[3]);
++	}
++	lck_mtx_unlock(&ginkgo_emmc_lock);
++	printf("GINKGO EMMC: self-test %s (%d)\n", error ? "FAILED" : "passed", error);
++}
++
++static int
++ginkgo_emmc_init(void)
++{
++	char want[64] = "userdata";
++	uint32_t rw = 0;
++	PE_parse_boot_argn("emmcroot", want, sizeof(want));
++	PE_parse_boot_argn("emmcrw", &rw, sizeof(rw));
++
++	lck_mtx_lock(&ginkgo_emmc_lock);
++	int error = ginkgo_emmc_probe();
++	if (!error) {
++		error = emmc_gpt(want, false);
++	}
++	lck_mtx_unlock(&ginkgo_emmc_lock);
++	if (error) {
++		return error;
++	}
++
++	ge.bmajor = bdevsw_add(-1, &ginkgo_emmc_bdevsw);
++	if (ge.bmajor < 0) {
++		return ENXIO;
++	}
++	ge.cmajor = cdevsw_add_with_bdev(-1, &ginkgo_emmc_cdevsw, ge.bmajor);
++	if (ge.cmajor < 0) {
++		return ENXIO;
++	}
++	ge.bdev = makedev(ge.bmajor, 0);
++	devfs_make_node(ge.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
++	devfs_make_node(makedev(ge.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
++	/* Only now, with the partition bounds known, can writes be allowed. */
++	ge.writable = (rw != 0);
++	ge.ready = true;
++	printf("GINKGO EMMC: \"%s\" first sector 0x%llx, %llu MiB, %s\n",
++	    ge.name, ge.first_sector, ge.nsectors * SECTOR >> 20,
++	    ge.writable ? "read-write" : "read-only");
++	return 0;
++}
++
++int ginkgo_emmc_rootdev(dev_t *dev);
++int
++ginkgo_emmc_rootdev(dev_t *dev)
++{
++	if (!ge.ready) {
++		int error = ginkgo_emmc_init();
++		if (error) {
++			return error;
++		}
++	}
++	*dev = ge.bdev;
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index bb2a2bf..45e99b1 100644
 --- a/bsd/kern/bsd_init.c
@@ -278,6 +946,42 @@ index 2545cf9..beef4f9 100644
  	if (cpuName == NULL) {
  		return false;
  	}
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index e6c74aa..3e4e355 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -766,6 +766,31 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++//
++//	GINKGO: root on a GPT partition of the internal eMMC (bsd/dev/ginkgo_emmc.c);
++//	emmctest=1 only lists the GPT (read-only check) and keeps the chosen root.
++//
++	{
++		uint32_t emmctest = 0;
++		if (PE_parse_boot_argn("emmctest", &emmctest, sizeof(emmctest)) && emmctest) {
++			extern void ginkgo_emmc_selftest(void);
++			ginkgo_emmc_selftest();
++		}
++	}
++	if (strcmp(rdBootVar, "emmcroot0") == 0) {
++		extern int ginkgo_emmc_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int emmc_error = ginkgo_emmc_rootdev(root);
++		if (emmc_error) {
++			panic("IOFindBSDRoot: GINKGO eMMC root %s unavailable: %d", rdBootVar, emmc_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
 diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
 index aca295c..5ff1de3 100644
 --- a/libkern/conf/Makefile.template
