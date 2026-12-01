@@ -19,3 +19,17 @@ Notlar:
 - Kök dosya sisteminde `xiaomi,ginkgo` olmadığı için PlatformExpert eşleşmesi `qcom,trinket` üzerinden yapılmalı.
 - Bellek tabanı 0x40000000; kernel physBase sweet'teki 0xb0000000 yerine yeni seçilmeli (reserved-memory bölgelerinden kaçınarak).
 - Panel çeşitleri farklı olabilir (shenchao / tianma). Bu telefonda tianma aktif.
+
+# Durum ve bulgular (2026-12-02)
+
+Çalışan: 4K sayfalı GINKGO XNU, eMMC'deki iOS 16.7.16 kökünden kilit ekranı ve uygulamalar (~4-5 dk), 8 çekirdek (`cpus=8`), güç/ses tuşları, dokunmatik.
+
+- **CPU:** Kryo 260 (A73/A53, ARMv8.0), 16K granül yok → 4K çekirdek, `-mcpu=cortex-a53`. GICR ISENABLER0'ın ilk yazımı kayboluyor; her çekirdek `ml_set_decrementer`'da kendi redistributor'ını yeniden yazıyor. PSCI CPU_ON ile 2 küme × 4 çekirdek (MPIDR 0x000-0x003, 0x100-0x103).
+- **eMMC (sdhc_1 0x4744000):** ABL kapatıyor → tam SDHCI başlatma. PIO ~5,5 MB/s; `emmcdma=1` ADMA2 okuma (açılışta PIO ile karşılaştırılır), `emmchs=1` HS 52 MHz, `emmcbench=1` ölçüm. Yazma yalnızca `emmcrw=1` ile ve bölüm sınırı kontrolüyle.
+- **Tuşlar:** PMIC arbiter v5 (0x1c40000/0x3e00000/0x1c0a000), PM6125 PON + GPIO5 (ses açma), yalnızca okuma.
+- **Dokunmatik:** Novatek NT36672A (panel `dsi_nt36672a_tianma_vid_display`), QUP0 SE2 0x4a88000 GENI SPI (FW 0x101, proto 1). Tuzaklar: `SPI_TX_RX` tam çift yönlü değil, önce TX sonra RX (okuma = TX [adr, dummy] + RX n); TX FIFO TX watermark'tan sonra doldurulmalı; abort TX FIFO'yu boşaltmıyor (artıklar CS3'e gönderilir); komuttan sonra `GENI_FORCE_DEFAULT` yazmak veri yolunu kilitliyor; CS aktif düşük; GENI loopback hep 0. Yazılım (`novatek_ts_tianma_fw.bin`, stok vendor.img'den, depoda yok) ADT'ye `mkadt --touch-fw` ile gömülür, her açılışta SRAM'e hw-CRC ile indirilir.
+- **Ekran:** MDP VIG0, 1080x2340, 0x5c000000. iOS yüzeylerinde R/B ters → `sweetfb_rbswap=1` SSPP SRC_UNPACK_PATTERN bayt 0/2'yi değiştirir (CTL flush ile).
+- **Saat:** PM6125 RTC (0x6048) Android tarafından ayarlanmıyor; `ginkgo_epoch` boot-arg'ı (tools/boot-now.sh açılış anında yazar) + uptime.
+- **Shim deney döngüsü:** `ginkgo/shim`, `SHIM_CFLAGS=-DSPITEST ./build.sh` → yerelde saniyeler, sonuçlar iri yazıyla ekranda; donanım denemeleri 15 dakikalık CI derlemesi yerine burada.
+
+Araçlar (`ginkgo/tools`): `boot-now.sh RUN TAG "boot-args"` (imajı kurar, saati yazar, `fastboot boot`; hiçbir şey flash'lanmaz), `make-root.sh` (IPSW'den HFS+ kök imajı; sudo), `syncheck.sh` (sürücüyü göndermeden önce clang sözdizimi kontrolü), `cam-record.sh` (ikinci bir Android telefonun kamerasından scrcpy ile ekran kaydı).
