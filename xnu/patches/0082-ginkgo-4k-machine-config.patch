@@ -1109,6 +1109,44 @@ index 2545cf9..beef4f9 100644
  	if (cpuName == NULL) {
  		return false;
  	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a62416c..a84c0f6 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -115,6 +115,7 @@ public:
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
++	bool          fKeepOn;        /* boot-arg sweetfb_keepon=1: ignore display off */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -168,6 +169,14 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++	/*
++	 * ginkgo has no power/volume key driver yet: once backboardd turns the
++	 * display off (auto-lock) nothing can turn it back on. sweetfb_keepon=1
++	 * logs the request and keeps showing frames.
++	 */
++	int keepon = 0;
++	PE_parse_boot_argn("sweetfb_keepon", &keepon, sizeof(keepon));
++	fKeepOn = keepon != 0;
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+ 	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+@@ -535,6 +544,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
++			if (off && fFB->fKeepOn) {
++				IOLog("SWEET FB: display off requested, ignored (sweetfb_keepon)\n");
++				break;
++			}
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 index e6c74aa..3e4e355 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
