@@ -507,7 +507,7 @@ index b082a10..685b79a 100644
  	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;
  	bool idle_disallowed = false;
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index a1f2a91..5b61e03 100644
+index a1f2a91..938b58c 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -91,6 +91,9 @@ TUNABLE_WRITEABLE(boolean_t, skip_second_stage_lock_on_dev_fused, "skip_second_s
@@ -520,17 +520,19 @@ index a1f2a91..5b61e03 100644
  
  #define MPIDR_CPU_ID(mpidr_el1_val)             (((mpidr_el1_val) & MPIDR_AFF0_MASK) >> MPIDR_AFF0_SHIFT)
  #define MPIDR_CLUSTER_ID(mpidr_el1_val)         (((mpidr_el1_val) & MPIDR_AFF1_MASK) >> MPIDR_AFF1_SHIFT)
-@@ -2053,6 +2056,21 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2053,6 +2056,23 @@ ml_set_decrementer(uint32_t dec_value)
  	} else {
  		__builtin_arm_wsr64("CNTV_TVAL_EL0", (uint64_t)dec_value);
  	}
 +#if defined(ARM64_BOARD_CONFIG_GINKGO)
 +	{
 +		extern uint64_t ginkgo_gicr_state(void);
++		extern uint64_t ginkgo_gicr_fix(void);
 +		static uint32_t ginkgo_dec_count;
 +		uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
 +		ginkgo_hud(3, "DEC ", ((uint64_t)(++ginkgo_dec_count & 0xffff) << 48) |
 +		    ((ctl & 0xff) << 32) | dec_value);
++		ginkgo_hud(7, "FIX ", ginkgo_gicr_fix());
 +		ginkgo_hud(4, "GICR", ginkgo_gicr_state());
 +		ginkgo_hud(5, "ICC ",
 +		    ((__builtin_arm_rsr64("ICC_PMR_EL1") & 0xff) << 48) |
@@ -808,10 +810,10 @@ index 1e7ca07..a1c2cd2 100644
  	if (vm_compression_limit == 0) {
  		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
-index 6089db9..6b82e6f 100644
+index 6089db9..8df9e92 100644
 --- a/pexpert/arm/pe_fiq.c
 +++ b/pexpert/arm/pe_fiq.c
-@@ -50,6 +50,22 @@ _gic_write32(vm_offset_t addr, uint32_t value)
+@@ -50,6 +50,52 @@ _gic_write32(vm_offset_t addr, uint32_t value)
  #define gicr_write32(offset, data) (_gic_write32(gicr_pe_base + (offset), (data)))
  #define gicr_read64(offset) (_gic_read64(gicr_pe_base + (offset)))
  
@@ -829,12 +831,42 @@ index 6089db9..6b82e6f 100644
 +	return ((uint64_t)_gic_read32(ginkgo_gicr_pe0 + 0x10100) << 32) |
 +	       _gic_read32(ginkgo_gicr_pe0 + 0x10200);
 +}
++
++/*
++ * ginkgo bring-up: boot 8's HUD showed ISENABLER0 == 0 although pe_init_fiq
++ * enabled the virtual timer and SGI1, so no IRQ ever arrived. Re-assert the
++ * group/priority/enable setup when it is missing and count how often.
++ * Returns fixes(16) | intid(8) | 0(8) | WAKER(16 low bits) | IGROUPR0(32).
++ */
++static uint32_t ginkgo_gicr_fixes;
++uint64_t ginkgo_gicr_fix(void);
++uint64_t
++ginkgo_gicr_fix(void)
++{
++	if (!ginkgo_gicr_pe0) {
++		return ~0ULL;
++	}
++	uint32_t want = (1U << sweet_vtimer_intid) | (1U << SWEET_IPI_SGI);
++	if ((_gic_read32(ginkgo_gicr_pe0 + GICR_ISENABLER0) & want) != want) {
++		ginkgo_gicr_fixes++;
++		_gic_write32(ginkgo_gicr_pe0 + GICR_IGROUPR0, 0xFFFFFFFF);
++		for (unsigned int i = 0; i < 32; i += 4) {
++			_gic_write32(ginkgo_gicr_pe0 + GICR_IPRIORITYR0 + i, 0xA0A0A0A0);
++		}
++		_gic_write32(ginkgo_gicr_pe0 + GICR_ISENABLER0, want);
++		__builtin_arm_dsb(DSB_SY);
++	}
++	return ((uint64_t)(ginkgo_gicr_fixes & 0xffff) << 48) |
++	       ((uint64_t)(sweet_vtimer_intid & 0xff) << 40) |
++	       ((uint64_t)(_gic_read32(ginkgo_gicr_pe0 + GICR_WAKER) & 0xffff) << 32) |
++	       _gic_read32(ginkgo_gicr_pe0 + GICR_IGROUPR0);
++}
 +#endif
 +
  static vm_offset_t
  find_gicr_pe_base()
  {
-@@ -145,6 +161,11 @@ pe_init_fiq()
+@@ -145,6 +191,11 @@ pe_init_fiq()
  
  	// Find the redistributor for this processor
  	vm_offset_t gicr_pe_base = find_gicr_pe_base();
