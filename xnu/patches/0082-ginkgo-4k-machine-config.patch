@@ -25,10 +25,10 @@ index 6630131..9679c86 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/ginkgo_emmc.c b/bsd/dev/ginkgo_emmc.c
 new file mode 100644
-index 0000000..8c33432
+index 0000000..30c1b2c
 --- /dev/null
 +++ b/bsd/dev/ginkgo_emmc.c
-@@ -0,0 +1,650 @@
+@@ -0,0 +1,714 @@
 +/*
 + * GINKGO internal eMMC root device (Redmi Note 8, SM6125 sdhc_1 @ 0x4744000,
 + * "qcom,sdhci-msm-v5", 8-bit eMMC).
@@ -112,6 +112,14 @@ index 0000000..8c33432
 +#define RESET_CMD               (1u << 25)
 +#define RESET_DATA              (1u << 26)
 +
++#define SDHCI_HOST_PWR          0x28    /* [7:0] host ctrl 1, [15:8] power, [23:16] block gap */
++#define SDHCI_CTRL2             0x3c    /* [15:0] auto CMD error, [31:16] host ctrl 2 */
++#define CLK_INT_EN              (1u << 0)
++#define CLK_INT_STABLE          (1u << 1)
++#define CLK_SD_EN               (1u << 2)
++
++#define MMC_SELECT              7
++#define MMC_SEND_STATUS         13
 +#define MMC_SWITCH              6
 +#define MMC_SEND_EXT_CSD        8
 +#define MMC_READ_SINGLE         17
@@ -303,12 +311,68 @@ index 0000000..8c33432
 +
 +static uint8_t emmc_buf[MAX_BLOCKS * SECTOR] __attribute__((aligned(64)));
 +
++/*
++ * ABL leaves the host clocked (INT_CLK_EN | INT_CLK_STABLE) but with the card
++ * clock off (boot 12: CLK 0x0003, CMD8 never completed). Turn the SD clock
++ * back on with ABL's divider, then find the card: CMD13 with the RCAs Linux
++ * (1) and UEFI loaders (2) use, CMD7 to select it if it is in stand-by.
++ */
++static const char *const mmc_states[] = {
++	"idle", "ready", "ident", "stby", "tran", "data", "rcv", "prg", "dis", "btst", "slp",
++};
++
++static int
++emmc_wake_card(void)
++{
++	uint32_t clk = rd32(SDHCI_CLK_TO_RST);
++	printf("GINKGO EMMC: ctrl1/pwr 0x%08x, ctrl2 0x%08x, clk/to/rst 0x%08x\n",
++	    rd32(SDHCI_HOST_PWR), rd32(SDHCI_CTRL2), clk);
++	if (!(clk & CLK_SD_EN)) {
++		wr32(SDHCI_CLK_TO_RST, (clk & 0x00ffffffu) | CLK_INT_EN);
++		uint64_t dl = deadline_in(20 * NSEC_PER_MSEC);
++		while (!(rd32(SDHCI_CLK_TO_RST) & CLK_INT_STABLE) && !timed_out(dl)) {
++		}
++		wr32(SDHCI_CLK_TO_RST, (rd32(SDHCI_CLK_TO_RST) & 0x00ffffffu) | CLK_INT_EN | CLK_SD_EN);
++		delay(1000);
++		printf("GINKGO EMMC: SD clock enabled: clk/to/rst 0x%08x present 0x%08x\n",
++		    rd32(SDHCI_CLK_TO_RST), rd32(SDHCI_PRESENT));
++	}
++	emmc_reset_cmd_data();
++
++	static const uint32_t rcas[] = { 1, 2 };
++	for (unsigned int i = 0; i < sizeof(rcas) / sizeof(rcas[0]); i++) {
++		uint32_t r1 = 0;
++		if (emmc_cmd(MMC_SEND_STATUS, rcas[i] << 16, CMD_RESP_48, NULL, 0, false, &r1) != 0) {
++			printf("GINKGO EMMC: CMD13 rca %u: no answer\n", rcas[i]);
++			continue;
++		}
++		uint32_t st = (r1 >> 9) & 0xf;
++		printf("GINKGO EMMC: CMD13 rca %u: R1 0x%08x state %s\n", rcas[i], r1,
++		    st < sizeof(mmc_states) / sizeof(mmc_states[0]) ? mmc_states[st] : "?");
++		if (st == 3) {          /* stby: select it */
++			int e = emmc_cmd(MMC_SELECT, rcas[i] << 16, CMD_RESP_48_BUSY, NULL, 0, false, &r1);
++			printf("GINKGO EMMC: CMD7 select rca %u: %d (R1 0x%08x)\n", rcas[i], e, r1);
++			return e;
++		}
++		if (st == 4) {          /* tran: ready for data commands */
++			return 0;
++		}
++		printf("GINKGO EMMC: card state %u not handled\n", st);
++		return ENXIO;
++	}
++	return ENXIO;
++}
++
 +/* EXT_CSD: card size and the selected hardware partition; select the user area. */
 +static int
 +emmc_check_card(void)
 +{
 +	uint32_t r1 = 0;
-+	int error = emmc_cmd(MMC_SEND_EXT_CSD, 0, CMD_RESP_48, emmc_buf, 1, false, &r1);
++	int error = emmc_wake_card();
++	if (error) {
++		return error;
++	}
++	error = emmc_cmd(MMC_SEND_EXT_CSD, 0, CMD_RESP_48, emmc_buf, 1, false, &r1);
 +	if (error) {
 +		return error;
 +	}
