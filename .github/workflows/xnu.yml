@@ -151,3 +151,25 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
+      # Small artifact for the phone loop: just the gzipped kernel, its hash and
+      # the error summary (the full xnu-kernel artifact is ~60 MB and GitHub
+      # artifact downloads are sometimes very slow).
+      - name: Minimal kernel artifact
+        if: always()
+        run: |
+          mkdir -p out-min
+          for k in out/kernel.*; do
+            case "$k" in *.link|*SHA256SUMS) continue;; esac
+            [ -f "$k" ] && gzip -9 -c "$k" > "out-min/$(basename "$k").gz"
+          done
+          cp out/SHA256SUMS out/errors.txt out-min/ 2>/dev/null || true
+          ls -la out-min
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-kernel-min
+          path: out-min/
+          compression-level: 0
+          if-no-files-found: warn
