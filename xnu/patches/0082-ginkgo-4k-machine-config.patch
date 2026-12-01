@@ -850,10 +850,10 @@ index 0000000..ba9dfc0
 +#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/dev/ginkgo_touch.c b/bsd/dev/ginkgo_touch.c
 new file mode 100644
-index 0000000..809d6ee
+index 0000000..f351b82
 --- /dev/null
 +++ b/bsd/dev/ginkgo_touch.c
-@@ -0,0 +1,851 @@
+@@ -0,0 +1,866 @@
 +/*
 + * GINKGO touchscreen: Novatek NT36672A on SPI (Redmi Note 8, tianma panel).
 + *
@@ -1165,6 +1165,7 @@ index 0000000..809d6ee
 +static void
 +gt_spi_abort(void)
 +{
++	wr(gt.se, SE_GENI_TX_WATERMARK, 0);
 +	wr(gt.se, SE_GENI_M_CMD_CTRL, 2u);      /* abort */
 +	(void)wait_clear(gt.se, SE_GENI_STATUS, 1u, 5000);
 +	for (unsigned i = 0; i < 64 && (rd(gt.se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu); i++) {
@@ -1194,6 +1195,15 @@ index 0000000..809d6ee
 +		wr(gt.se, SE_SPI_RX_TRANS_LEN, len);
 +	}
 +	wr(gt.se, SE_GENI_M_CMD0, op << 27);
++	/*
++	 * Like spi-geni-qcom (and sweet's working GENI I2C): arm the TX
++	 * watermark after the command and only fill the FIFO when the sequencer
++	 * raises TX_WM. Words written straight after M_CMD0 with watermark 0
++	 * were lost: the SE's own loopback returned all zeros.
++	 */
++	if (tx) {
++		wr(gt.se, SE_GENI_TX_WATERMARK, 1);
++	}
 +
 +	uint32_t sent = 0, got = 0;
 +	uint64_t deadline;
@@ -1205,9 +1215,9 @@ index 0000000..809d6ee
 +			gt_spi_abort();
 +			return EIO;
 +		}
-+		if (tx && sent < len) {
++		if (tx && sent < len && (irq & M_TX_WM)) {
 +			uint32_t used = rd(gt.se, SE_GENI_TX_FIFO_STATUS) & 0xfffffffu;
-+			while (used < gt.tx_depth && sent < len) {
++			while (used < gt.tx_depth - 1u && sent < len) {
 +				uint32_t w = 0;
 +				for (unsigned j = 0; j < 4 && sent < len; j++) {
 +					w |= (uint32_t)tx[sent++] << (8u * j);
@@ -1215,6 +1225,11 @@ index 0000000..809d6ee
 +				wr(gt.se, SE_GENI_TX_FIFOn, w);
 +				used++;
 +			}
++			if (sent >= len) {
++				wr(gt.se, SE_GENI_TX_WATERMARK, 0);
++			}
++			wr(gt.se, SE_GENI_M_IRQ_CLEAR, M_TX_WM);
++			irq &= ~M_TX_WM;
 +		}
 +		if (rx) {
 +			uint32_t wc = rd(gt.se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu;
@@ -1225,11 +1240,11 @@ index 0000000..809d6ee
 +				}
 +			}
 +		}
-+		if ((irq & M_CMD_DONE) && (!rx || got >= len)) {
++		if ((irq & M_CMD_DONE) && (!rx || got >= len) && (!tx || sent >= len)) {
 +			wr(gt.se, SE_GENI_M_IRQ_CLEAR, irq);
 +			return 0;
 +		}
-+		wr(gt.se, SE_GENI_M_IRQ_CLEAR, irq & (M_RX_WM | M_RX_LAST | M_TX_WM));
++		wr(gt.se, SE_GENI_M_IRQ_CLEAR, irq & (M_RX_WM | M_RX_LAST));
 +		if (mach_absolute_time() > deadline) {
 +			printf("GINKGO TOUCH: SPI timeout irq 0x%x status 0x%x (sent %u got %u of %u)\n",
 +			    irq, rd(gt.se, SE_GENI_STATUS), sent, got, len);
