@@ -166,7 +166,11 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
             cpu_nodes.append(node(f'cpu{core}', [
                 ph(),
                 ('device_type', cstr('cpu')),
-                ('compatible', cstr('qcom,kryo260') + cstr('ARM,v8')),
+                # 'qcom,kryo470' is what SweetCPU's IONameMatch looks for
+                # (iokit/KernelConfigTables.cpp); without it no CPU driver
+                # starts, max_cpus is never published and the boot waits in
+                # kperf_init_early -> ml_wait_max_cpus forever.
+                ('compatible', cstr('qcom,kryo260') + cstr('qcom,kryo470') + cstr('ARM,v8')),
                 ('reg', u32(mpidr)),
                 ('cpu-id', u32(core)),
                 ('cluster-id', u32(mpidr >> 8)),
