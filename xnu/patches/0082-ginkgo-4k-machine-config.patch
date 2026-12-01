@@ -132,6 +132,64 @@ index 0000000..cd5f7d7
 +
 +options   CONFIG_RESLIDE_SHARED_CACHE		# <reslide_shared_cache>
 +options   CONFIG_KERNEL_TBI		# <kernel_tbi>
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index d74c063..b6a7e34 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -69,6 +69,11 @@ SECURITY_READ_ONLY_LATE(static IOPlatformExpertDevice*) gRootNub;
+ #include <kern/clock.h>
+ #include <sys/time.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++extern "C" uint64_t mach_absolute_time(void);
++extern "C" boolean_t ml_get_interrupts_enabled(void);
++#endif
++
+ void
+ IOKitInitializeTime( void )
+ {
+@@ -77,6 +82,31 @@ IOKitInitializeTime( void )
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	/*
++	 * ginkgo bring-up: the boot never woke from the 30 s IORTC wait below.
++	 * Sample the virtual timer and the IRQ counters (osfmk/arm64/sleh.c)
++	 * with busy-wait delays, which need no interrupt.
++	 */
++	{
++		extern volatile uint32_t ginkgo_irq_vtimer, ginkgo_irq_other,
++		    ginkgo_irq_spurious, ginkgo_irq_last;
++		for (int i = 0; i < 5; i++) {
++			uint64_t now = mach_absolute_time();
++			uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++			uint64_t cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++			uint64_t vct = __builtin_arm_rsr64("CNTVCT_EL0");
++			uint64_t daif = __builtin_arm_rsr64("DAIF");
++			IOLog("GINKGO TIME %d: abs=%llu vct=%llu cval=%llu ctl=%llx daif=%llx "
++			    "irq vtimer=%u other=%u spurious=%u last=%u intr=%d\n",
++			    i, now, vct, cval, ctl, daif, ginkgo_irq_vtimer, ginkgo_irq_other,
++			    ginkgo_irq_spurious, ginkgo_irq_last, ml_get_interrupts_enabled());
++			IODelay(1000000);
++		}
++		IOLog("GINKGO TIME: entering IORTC wait (30 s)\n");
++	}
++#endif
++
+ // RTC is not present on this target
+ #ifndef BCM2837
+ 	IOService::waitForService(
+@@ -87,6 +117,9 @@ IOKitInitializeTime( void )
+ 		IOService::resourceMatching("IONVRAM"), &t );
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	IOLog("GINKGO TIME: IORTC wait returned\n");
++#endif
+ 	clock_initialize_calendar();
+ }
+ 
 diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
 index aca295c..5ff1de3 100644
 --- a/libkern/conf/Makefile.template
@@ -333,6 +391,45 @@ index 06bb568..d860cb8 100644
  	__asm__ volatile("dsb ishst" ::: "memory");
  }
  #endif
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 24f1abc..61a2591 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -83,8 +83,14 @@
+ 
+ #if CONFIG_UBSAN_MINIMAL
+ #include <san/ubsan_minimal.h>
++
+ #endif /* CONFIG_UBSAN_MINIMAL */
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++/* ginkgo bring-up: IRQ counters printed by IOKitInitializeTime (IOStartIOKit.cpp). */
++volatile uint32_t ginkgo_irq_vtimer, ginkgo_irq_other, ginkgo_irq_spurious, ginkgo_irq_last;
++#endif
++
+ 
+ #ifndef __arm64__
+ #error Should only be compiling for arm64.
+@@ -1865,8 +1871,19 @@ sleh_irq(arm_saved_state_t *state)
+ 	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
+ 
+ 	if (intid >= 1020 && intid <= 1023) {
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++		ginkgo_irq_spurious++;
++#endif
+ 		return; /* spurious */
+ 	}
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	ginkgo_irq_last = intid;
++	if (intid == sweet_vtimer_intid) {
++		ginkgo_irq_vtimer++;
++	} else {
++		ginkgo_irq_other++;
++	}
++#endif
+ 	if (intid == sweet_vtimer_intid) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 index 023086f..efe10cf 100644
 --- a/osfmk/arm64/start.s
