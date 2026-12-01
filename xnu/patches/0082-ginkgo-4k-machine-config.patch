@@ -850,10 +850,10 @@ index 0000000..ba9dfc0
 +#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/dev/ginkgo_touch.c b/bsd/dev/ginkgo_touch.c
 new file mode 100644
-index 0000000..f351b82
+index 0000000..cb4c202
 --- /dev/null
 +++ b/bsd/dev/ginkgo_touch.c
-@@ -0,0 +1,866 @@
+@@ -0,0 +1,910 @@
 +/*
 + * GINKGO touchscreen: Novatek NT36672A on SPI (Redmi Note 8, tianma panel).
 + *
@@ -1174,6 +1174,10 @@ index 0000000..f351b82
 +	wr(gt.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
 +}
 +
++/* Last transfer, for the repeated summary: OR of M_IRQ bits seen, FIFO words written/read, result. */
++static uint32_t gt_x_irq, gt_x_txw, gt_x_rxw, gt_x_txst;
++static int gt_x_err;
++
 +/* One full-duplex transfer of len bytes (tx and/or rx may be NULL). */
 +static int
 +gt_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
@@ -1206,11 +1210,15 @@ index 0000000..f351b82
 +	}
 +
 +	uint32_t sent = 0, got = 0;
++	gt_x_irq = gt_x_txw = gt_x_rxw = 0;
++	gt_x_err = 0;
 +	uint64_t deadline;
 +	nanoseconds_to_deadline(2 * NSEC_PER_SEC, &deadline);
 +	for (;;) {
 +		uint32_t irq = rd(gt.se, SE_GENI_M_IRQ_STATUS);
++		gt_x_irq |= irq;
 +		if (irq & M_ERRORS) {
++			gt_x_err = EIO;
 +			printf("GINKGO TOUCH: SPI error irq 0x%x (sent %u got %u of %u)\n", irq, sent, got, len);
 +			gt_spi_abort();
 +			return EIO;
@@ -1223,6 +1231,7 @@ index 0000000..f351b82
 +					w |= (uint32_t)tx[sent++] << (8u * j);
 +				}
 +				wr(gt.se, SE_GENI_TX_FIFOn, w);
++				gt_x_txw++;
 +				used++;
 +			}
 +			if (sent >= len) {
@@ -1235,6 +1244,7 @@ index 0000000..f351b82
 +			uint32_t wc = rd(gt.se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu;
 +			while (wc--) {
 +				uint32_t w = rd(gt.se, SE_GENI_RX_FIFOn);
++				gt_x_rxw++;
 +				for (unsigned j = 0; j < 4 && got < len; j++) {
 +					rx[got++] = (uint8_t)(w >> (8u * j));
 +				}
@@ -1246,6 +1256,8 @@ index 0000000..f351b82
 +		}
 +		wr(gt.se, SE_GENI_M_IRQ_CLEAR, irq & (M_RX_WM | M_RX_LAST));
 +		if (mach_absolute_time() > deadline) {
++			gt_x_err = ETIMEDOUT;
++			gt_x_txst = rd(gt.se, SE_GENI_TX_FIFO_STATUS);
 +			printf("GINKGO TOUCH: SPI timeout irq 0x%x status 0x%x (sent %u got %u of %u)\n",
 +			    irq, rd(gt.se, SE_GENI_STATUS), sent, got, len);
 +			gt_spi_abort();
@@ -1334,6 +1346,7 @@ index 0000000..f351b82
 +		v = e ? "SPI-ERROR" : z == 6 ? "ALL-ZERO" : f == 6 ? "ALL-FF" : "OTHER";
 +		gt_sleep_ms(10);
 +	}
++	memcpy(gd.id, b + 1, 6);
 +	printf("GINKGO TOUCH: %s -> %s  [%02x %02x %02x %02x %02x %02x] (%d)\n", tag, v,
 +	    b[1], b[2], b[3], b[4], b[5], b[6], e);
 +	return v[0] == 'N' ? 0 : ENODEV;
@@ -1345,9 +1358,20 @@ index 0000000..f351b82
 + * the NT36672A event buffer SRAM (0x21C10, harmless before firmware
 + * download) at two SPI clocks.
 + */
++static struct {
++	bool ran;
++	int lb_err;
++	uint8_t lb_rx[8];
++	uint32_t lb_irq, lb_txw, lb_rxw, lb_same;
++	uint32_t sr_same[2], sr_nz[2];
++	int sr_err[2];
++	uint8_t id[6];
++} gd;
++
 +static void
 +gt_diag(void)
 +{
++	gd.ran = true;
 +	printf("GINKGO TOUCH: regs slave_en %u loopback %u cgc 0x%x out 0x%x mclk 0x%x clksel %u word %u trans 0x%x\n",
 +	    rd(gt.se, SE_SPI_SLAVE_EN), rd(gt.se, SE_SPI_LOOPBACK), rd(gt.se, GENI_CGC_CTRL),
 +	    rd(gt.se, GENI_OUTPUT_CTRL), rd(gt.se, GENI_SER_M_CLK_CFG), rd(gt.se, SE_GENI_CLK_SEL),
@@ -1362,6 +1386,12 @@ index 0000000..f351b82
 +	for (int i = 0; i < 8; i++) {
 +		same += rx[i] == pat[i];
 +	}
++	gd.lb_err = e;
++	memcpy(gd.lb_rx, rx, 8);
++	gd.lb_irq = gt_x_irq;
++	gd.lb_txw = gt_x_txw;
++	gd.lb_rxw = gt_x_rxw;
++	gd.lb_same = same;
 +	printf("GINKGO TOUCH: LOOPBACK %s  [%02x %02x %02x %02x %02x %02x %02x %02x] (%d)\n",
 +	    !e && same == 8 ? "OK" : "BAD", rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7], e);
 +
@@ -1386,6 +1416,9 @@ index 0000000..f351b82
 +		for (int i = 1; i <= 8; i++) {
 +			same += r[i] == w[i];
 +		}
++		gd.sr_same[d] = same;
++		gd.sr_nz[d] = nz;
++		gd.sr_err[d] = e ? e : (ew ? ew : er);
 +		printf("GINKGO TOUCH: %u Hz SRAM RW %s  same %u/8 [%02x %02x %02x %02x] sram nonzero %u/16 (%d %d %d)\n",
 +		    19200000u / divs[d], !ew && !er && same == 8 ? "OK" : "BAD", same, r[1], r[2], r[3], r[4],
 +		    nz, e, ew, er);
@@ -1637,6 +1670,17 @@ index 0000000..f351b82
 +	int e = nvt_check_chip();
 +	if (e) {
 +		printf("GINKGO TOUCH: NO CHIP in any cs/mode; stopping\n");
++		/* Repeat the findings so a camera can't miss them (3 min). */
++		for (int i = 0; i < 18; i++) {
++			gt_sleep_ms(10000);
++			printf("GINKGO TOUCH SUMMARY %d: LOOPBACK %s same %u/8 rx %02x %02x %02x %02x txw %u rxw %u irq 0x%x err %d | "
++			    "SRAM 6M %s %u/8 nz %u err %d | SRAM 1M %s %u/8 nz %u err %d | last id %02x %02x %02x %02x %02x %02x\n",
++			    i, gd.lb_same == 8 && !gd.lb_err ? "OK" : "BAD", gd.lb_same, gd.lb_rx[0], gd.lb_rx[1],
++			    gd.lb_rx[2], gd.lb_rx[3], gd.lb_txw, gd.lb_rxw, gd.lb_irq, gd.lb_err,
++			    gd.sr_same[0] == 8 && !gd.sr_err[0] ? "OK" : "BAD", gd.sr_same[0], gd.sr_nz[0], gd.sr_err[0],
++			    gd.sr_same[1] == 8 && !gd.sr_err[1] ? "OK" : "BAD", gd.sr_same[1], gd.sr_nz[1], gd.sr_err[1],
++			    gd.id[0], gd.id[1], gd.id[2], gd.id[3], gd.id[4], gd.id[5]);
++		}
 +		thread_terminate(current_thread());
 +	}
 +	uint64_t t0 = mach_absolute_time(), ns;
