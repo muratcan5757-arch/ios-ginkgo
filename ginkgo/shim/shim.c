@@ -8,6 +8,7 @@
  */
 #include <stdint.h>
 #include "console.h"
+#include "fdt.h"
 #include "mmu.h"
 #include "loader.h"
 
@@ -369,6 +370,60 @@ static uint32_t to_us(uint64_t ticks)
 	return ticks * 10 / 192;	/* 19.2 MHz */
 }
 
+/*
+ * Which panel (and so which touch controller) is fitted: ABL names the DSI
+ * panel in /chosen/bootargs (msm_drm.dsi_display0=...). Show every
+ * bootargs word that mentions the display or touch, in 34-char pieces.
+ */
+static int has(const char *w, uint32_t n, const char *k)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t j = 0;
+		while (k[j] && i + j < n && w[i + j] == k[j])
+			j++;
+		if (!k[j])
+			return 1;
+	}
+	return 0;
+}
+
+static void show_panel_args(uint64_t dtb)
+{
+	const char *a;
+	uint32_t len, shown = 0;
+	if (!fdt_chosen_str(dtb, "bootargs", &a, &len)) {
+		con_str("BOOTARGS", "none in /chosen");
+		return;
+	}
+	con_hex2("BOOTARGS", "len=", len, "at=", (uint32_t)(uintptr_t)a);
+	for (uint32_t i = 0; i < len && a[i];) {
+		while (i < len && a[i] == ' ')
+			i++;
+		uint32_t s = i;
+		while (i < len && a[i] && a[i] != ' ')
+			i++;
+		uint32_t n = i - s;
+		/* no pointer tables here: the shim must stay free of absolute relocations */
+		int hit = has(a + s, n, "dsi") | has(a + s, n, "panel") | has(a + s, n, "display") |
+		    has(a + s, n, "lcd") | has(a + s, n, "touch") | has(a + s, n, "tp_") |
+		    has(a + s, n, "nvt") | has(a + s, n, "focal") | has(a + s, n, "fts");
+		if (!hit || shown >= 24)
+			continue;
+		for (uint32_t o = 0; o < n && shown < 24; o += 34, shown++) {
+			char buf[35];
+			uint32_t m = n - o < 34 ? n - o : 34;
+			for (uint32_t c = 0; c < m; c++)
+				buf[c] = a[s + o + c];
+			buf[m] = 0;
+			con_str(o ? "" : "PANEL", buf);
+		}
+	}
+	if (!shown)
+		con_str("PANEL", "no dsi/panel word in bootargs");
+	con_skip();
+	delay_ms(15000);
+}
+
 void shim_main(uint64_t dtb)
 {
 	struct mmu_info mi;
@@ -388,6 +443,8 @@ void shim_main(uint64_t dtb)
 	con_hex2("FB", "w=", fb_w, "h=", fb_h);
 	con_hex2("FB", "fmt=", fb_fmt, "unpack=", fb_unpack);
 	con_skip();
+
+	show_panel_args(dtb);
 
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
 	stage = "loader";
