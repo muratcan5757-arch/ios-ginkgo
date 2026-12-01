@@ -850,10 +850,10 @@ index 0000000..ba9dfc0
 +#endif /* ARM64_BOARD_CONFIG_GINKGO */
 diff --git a/bsd/dev/ginkgo_touch.c b/bsd/dev/ginkgo_touch.c
 new file mode 100644
-index 0000000..ab71588
+index 0000000..c5577aa
 --- /dev/null
 +++ b/bsd/dev/ginkgo_touch.c
-@@ -0,0 +1,979 @@
+@@ -0,0 +1,792 @@
 +/*
 + * GINKGO touchscreen: Novatek NT36672A on SPI (Redmi Note 8, tianma panel).
 + *
@@ -1001,7 +1001,7 @@ index 0000000..ab71588
 +} gt;
 +
 +static uint8_t gt_buf[NVT_TRANSFER_LEN + 8];
-+static uint8_t gt_rbuf[NVT_TRANSFER_LEN + 8];
++
 +static int gt_sleep_chan;
 +
 +static inline uint32_t
@@ -1174,19 +1174,45 @@ index 0000000..ab71588
 +	wr(gt.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
 +}
 +
-+/* Last transfer, for the repeated summary: OR of M_IRQ bits seen, FIFO words written/read, result. */
-+static uint32_t gt_x_irq, gt_x_txw, gt_x_rxw, gt_x_txst;
-+static int gt_x_err;
-+
-+/* Test knobs for gt_diag: bytes per FIFO word (4 = 4x8 packing, 1 = 1x8), prefill before M_CMD0. */
-+static unsigned gt_fifo_bpw = 4;
-+static bool gt_prefill;
-+
-+/* One full-duplex transfer of len bytes (tx and/or rx may be NULL). */
-+static int
-+gt_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++/*
++ * The M_CMD_CTRL abort leaves TX words in the FIFO and the next command
++ * sends them first (seen on the phone: every transfer then carried the
++ * previous one's tail). Send leftovers to the unused CS3 with a TX-only
++ * command and drop stale RX words before each transfer.
++ */
++static void
++gt_fifo_drain(void)
 +{
-+	if (!len || len > sizeof(gt_buf)) {
++	uint32_t n = rd(gt.se, SE_GENI_TX_FIFO_STATUS) & 0xfffffffu;
++	if (n) {
++		wr(gt.se, SE_SPI_DEMUX_SEL, 3);
++		wr(gt.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++		wr(gt.se, SE_SPI_TX_TRANS_LEN, n * 4u);
++		wr(gt.se, SE_GENI_M_CMD0, SPI_TX_ONLY << 27);
++		for (unsigned i = 0; i < 100000 && !(rd(gt.se, SE_GENI_M_IRQ_STATUS) & M_CMD_DONE); i++) {
++			delay(1);
++		}
++		wr(gt.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++		wr(gt.se, SE_SPI_DEMUX_SEL, 0);
++		printf("GINKGO TOUCH: drained %u stale TX FIFO words\n", n);
++	}
++	for (unsigned i = 0; i < 64 && (rd(gt.se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu); i++) {
++		(void)rd(gt.se, SE_GENI_RX_FIFOn);
++	}
++}
++
++/*
++ * One SPI frame. This SE's SPI firmware (FW_REVISION 0x101) runs
++ * SPI_TX_RX as a TX phase of txlen bytes followed by an RX phase of rxlen
++ * bytes inside one chip-select frame, not full duplex (found with the shim:
++ * a full-duplex read of n bytes returned memory starting n bytes past the
++ * address). So reads are TX [addr, dummy] + RX n and writes are TX only.
++ * The TX FIFO is filled on the TX watermark, like spi-geni-qcom.
++ */
++static int
++gt_spi_xfer(const uint8_t *tx, uint32_t txlen, uint8_t *rx, uint32_t rxlen)
++{
++	if (!txlen || txlen > sizeof(gt_buf) || rxlen > NVT_TRANSFER_LEN + 8u) {
 +		return EINVAL;
 +	}
 +	if (!wait_clear(gt.se, SE_GENI_STATUS, 1u, 10000)) {
@@ -1194,86 +1220,56 @@ index 0000000..ab71588
 +		gt_spi_abort();
 +		return EBUSY;
 +	}
++	gt_fifo_drain();
 +	wr(gt.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
-+	uint32_t op = tx && rx ? SPI_TX_RX : (tx ? SPI_TX_ONLY : SPI_RX_ONLY);
-+	if (tx) {
-+		wr(gt.se, SE_SPI_TX_TRANS_LEN, len);
++	wr(gt.se, SE_SPI_TX_TRANS_LEN, txlen);
++	if (rxlen) {
++		wr(gt.se, SE_SPI_RX_TRANS_LEN, rxlen);
 +	}
-+	if (rx) {
-+		wr(gt.se, SE_SPI_RX_TRANS_LEN, len);
-+	}
-+	uint32_t sent = 0, got = 0;
-+	gt_x_irq = gt_x_txw = gt_x_rxw = 0;
-+	gt_x_err = 0;
-+	if (tx && gt_prefill) {
-+		while (gt_x_txw < gt.tx_depth - 1u && sent < len) {
-+			uint32_t w = 0;
-+			for (unsigned j = 0; j < gt_fifo_bpw && sent < len; j++) {
-+				w |= (uint32_t)tx[sent++] << (8u * j);
-+			}
-+			wr(gt.se, SE_GENI_TX_FIFOn, w);
-+			gt_x_txw++;
-+		}
-+	}
-+	wr(gt.se, SE_GENI_M_CMD0, op << 27);
-+	/*
-+	 * Like spi-geni-qcom (and sweet's working GENI I2C): arm the TX
-+	 * watermark after the command and only fill the FIFO when the sequencer
-+	 * raises TX_WM. Words written straight after M_CMD0 with watermark 0
-+	 * were lost: the SE's own loopback returned all zeros.
-+	 */
-+	if (tx && sent < len) {
-+		wr(gt.se, SE_GENI_TX_WATERMARK, 1);
-+	}
++	wr(gt.se, SE_GENI_M_CMD0, (rxlen ? SPI_TX_RX : SPI_TX_ONLY) << 27);
++	wr(gt.se, SE_GENI_TX_WATERMARK, 1);
 +
++	uint32_t sent = 0, got = 0;
 +	uint64_t deadline;
 +	nanoseconds_to_deadline(2 * NSEC_PER_SEC, &deadline);
 +	for (;;) {
 +		uint32_t irq = rd(gt.se, SE_GENI_M_IRQ_STATUS);
-+		gt_x_irq |= irq;
 +		if (irq & M_ERRORS) {
-+			gt_x_err = EIO;
-+			printf("GINKGO TOUCH: SPI error irq 0x%x (sent %u got %u of %u)\n", irq, sent, got, len);
++			printf("GINKGO TOUCH: SPI error irq 0x%x (sent %u/%u got %u/%u)\n", irq, sent, txlen, got, rxlen);
 +			gt_spi_abort();
 +			return EIO;
 +		}
-+		if (tx && sent < len && (irq & M_TX_WM)) {
++		if (sent < txlen && (irq & M_TX_WM)) {
 +			uint32_t used = rd(gt.se, SE_GENI_TX_FIFO_STATUS) & 0xfffffffu;
-+			while (used < gt.tx_depth - 1u && sent < len) {
++			while (used < gt.tx_depth - 1u && sent < txlen) {
 +				uint32_t w = 0;
-+				for (unsigned j = 0; j < gt_fifo_bpw && sent < len; j++) {
++				for (unsigned j = 0; j < 4 && sent < txlen; j++) {
 +					w |= (uint32_t)tx[sent++] << (8u * j);
 +				}
 +				wr(gt.se, SE_GENI_TX_FIFOn, w);
-+				gt_x_txw++;
 +				used++;
 +			}
-+			if (sent >= len) {
++			if (sent >= txlen) {
 +				wr(gt.se, SE_GENI_TX_WATERMARK, 0);
 +			}
 +			wr(gt.se, SE_GENI_M_IRQ_CLEAR, M_TX_WM);
 +			irq &= ~M_TX_WM;
 +		}
-+		if (rx) {
-+			uint32_t wc = rd(gt.se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu;
-+			while (wc--) {
-+				uint32_t w = rd(gt.se, SE_GENI_RX_FIFOn);
-+				gt_x_rxw++;
-+				for (unsigned j = 0; j < gt_fifo_bpw && got < len; j++) {
-+					rx[got++] = (uint8_t)(w >> (8u * j));
-+				}
++		uint32_t wc = rd(gt.se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu;
++		while (wc--) {
++			uint32_t w = rd(gt.se, SE_GENI_RX_FIFOn);
++			for (unsigned j = 0; j < 4 && got < rxlen; j++) {
++				rx[got++] = (uint8_t)(w >> (8u * j));
 +			}
 +		}
-+		if ((irq & M_CMD_DONE) && (!rx || got >= len) && (!tx || sent >= len)) {
++		if ((irq & M_CMD_DONE) && got >= rxlen && sent >= txlen) {
 +			wr(gt.se, SE_GENI_M_IRQ_CLEAR, irq);
 +			return 0;
 +		}
 +		wr(gt.se, SE_GENI_M_IRQ_CLEAR, irq & (M_RX_WM | M_RX_LAST));
 +		if (mach_absolute_time() > deadline) {
-+			gt_x_err = ETIMEDOUT;
-+			gt_x_txst = rd(gt.se, SE_GENI_TX_FIFO_STATUS);
-+			printf("GINKGO TOUCH: SPI timeout irq 0x%x status 0x%x (sent %u got %u of %u)\n",
-+			    irq, rd(gt.se, SE_GENI_STATUS), sent, got, len);
++			printf("GINKGO TOUCH: SPI timeout irq 0x%x status 0x%x (sent %u/%u got %u/%u)\n",
++			    irq, rd(gt.se, SE_GENI_STATUS), sent, txlen, got, rxlen);
 +			gt_spi_abort();
 +			return ETIMEDOUT;
 +		}
@@ -1287,20 +1283,15 @@ index 0000000..ab71588
 +nvt_write(uint8_t *buf, uint32_t len)
 +{
 +	buf[0] |= 0x80u;
-+	return gt_spi_xfer(buf, NULL, len);
++	return gt_spi_xfer(buf, len, NULL, 0);
 +}
 +
-+/* Reads len-1 bytes from offset buf[0] into buf[1..]; one dummy byte. */
++/* CTP_SPI_READ: reads len-1 bytes from offset buf[0] into buf[1..] (one dummy byte). */
 +static int
 +nvt_read(uint8_t *buf, uint32_t len)
 +{
-+	gt_buf[0] = buf[0] & 0x7fu;
-+	bzero(gt_buf + 1, len);
-+	int e = gt_spi_xfer(gt_buf, gt_rbuf, len + 1);
-+	if (!e) {
-+		memcpy(buf + 1, gt_rbuf + 2, len - 1);
-+	}
-+	return e;
++	uint8_t c[2] = { (uint8_t)(buf[0] & 0x7fu), 0 };
++	return gt_spi_xfer(c, 2, buf + 1, len - 1);
 +}
 +
 +static int
@@ -1326,196 +1317,27 @@ index 0000000..ab71588
 +	(void)nvt_write_addr(NVT_SPI_RD_FAST_ADDR, 0x00);
 +}
 +
-+/* nvt_eng_reset: before TP_RESX high in nvt_ts_probe */
-+static void
-+nvt_eng_reset(void)
-+{
-+	(void)nvt_write_addr(0x7FFF80u, 0x5a);
-+	delay(1000);
-+}
-+
-+/* Diagnostic results, repeated in the summary line after a failed probe. */
-+static struct {
-+	bool ran;
-+	int lb_err;
-+	uint8_t lb_rx[8];
-+	uint32_t lb_irq, lb_txw, lb_rxw, lb_same;
-+	uint32_t sr_same[2], sr_nz[2];
-+	int sr_err[2];
-+	uint8_t id[6];
-+	/* loopback variants: rx[0..3], same/8, irq, txw, rxw, err */
-+	uint8_t lv_rx[5][4];
-+	uint32_t lv_same[5], lv_irq[5], lv_txw[5], lv_rxw[5];
-+	int lv_err[5];
-+} gd;
-+
-+static const char *const gt_lv_name[5] = {
-+	"base 12345678", "base FF", "pack 1x8", "no FORCE_DEF", "prefill",
-+};
-+
-+/* One nvt_ts_check_chip_ver_trim round; the verdict is spelled out (camera-readable). */
-+static int
-+nvt_check_chip_once(unsigned tries, const char *tag)
-+{
-+	uint8_t b[8] = { 0 };
-+	int e = 0;
-+	const char *v = "OTHER";
-+	for (unsigned retry = 0; retry < tries; retry++) {
-+		nvt_bootloader_reset();
-+		bzero(b, sizeof(b));
-+		b[0] = 0x4e;
-+		nvt_set_page(0x1F600);
-+		e = nvt_read(b, 7);
-+		/* NT36672A trim ids: xx ff ff 72|82|25 66|65 03 */
-+		if (!e && b[6] == 0x03 && (b[5] == 0x66 || b[5] == 0x65)) {
-+			v = "NT36672A";
-+			break;
-+		}
-+		unsigned z = 0, f = 0;
-+		for (int i = 1; i <= 6; i++) {
-+			z += b[i] == 0x00;
-+			f += b[i] == 0xff;
-+		}
-+		v = e ? "SPI-ERROR" : z == 6 ? "ALL-ZERO" : f == 6 ? "ALL-FF" : "OTHER";
-+		gt_sleep_ms(10);
-+	}
-+	memcpy(gd.id, b + 1, 6);
-+	printf("GINKGO TOUCH: %s -> %s  [%02x %02x %02x %02x %02x %02x] (%d)\n", tag, v,
-+	    b[1], b[2], b[3], b[4], b[5], b[6], e);
-+	return v[0] == 'N' ? 0 : ENODEV;
-+}
-+
-+/*
-+ * Camera-readable diagnostics when no chip id comes back: the SE's own
-+ * loopback (TX->RX inside the engine), then a write/read-back of 8 bytes of
-+ * the NT36672A event buffer SRAM (0x21C10, harmless before firmware
-+ * download) at two SPI clocks.
-+ */
-+static void
-+gt_diag(void)
-+{
-+	gd.ran = true;
-+	printf("GINKGO TOUCH: regs slave_en %u loopback %u cgc 0x%x out 0x%x mclk 0x%x clksel %u word %u trans 0x%x\n",
-+	    rd(gt.se, SE_SPI_SLAVE_EN), rd(gt.se, SE_SPI_LOOPBACK), rd(gt.se, GENI_CGC_CTRL),
-+	    rd(gt.se, GENI_OUTPUT_CTRL), rd(gt.se, GENI_SER_M_CLK_CFG), rd(gt.se, SE_GENI_CLK_SEL),
-+	    rd(gt.se, SE_SPI_WORD_LEN), rd(gt.se, SE_SPI_TRANS_CFG));
-+
-+	static const uint8_t pat[8] = { 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0 };
-+	uint8_t rx[8] = { 0 };
-+	wr(gt.se, SE_SPI_LOOPBACK, 1);
-+	int e = gt_spi_xfer(pat, rx, 8);
-+	wr(gt.se, SE_SPI_LOOPBACK, 0);
-+	unsigned same = 0;
-+	for (int i = 0; i < 8; i++) {
-+		same += rx[i] == pat[i];
-+	}
-+	gd.lb_err = e;
-+	memcpy(gd.lb_rx, rx, 8);
-+	gd.lb_irq = gt_x_irq;
-+	gd.lb_txw = gt_x_txw;
-+	gd.lb_rxw = gt_x_rxw;
-+	gd.lb_same = same;
-+
-+	/* Variants: which part of the TX path loses the data? */
-+	static const uint8_t ff[8] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
-+	for (int v = 0; v < 5; v++) {
-+		const uint8_t *tp = v == 1 ? ff : pat;
-+		if (v == 2) {
-+			gt_fifo_bpw = 1;
-+			wr(gt.se, SE_GENI_TX_PACKING_CFG0, 0xffu);
-+			wr(gt.se, SE_GENI_TX_PACKING_CFG1, 0);
-+			wr(gt.se, SE_GENI_RX_PACKING_CFG0, 0xffu);
-+			wr(gt.se, SE_GENI_RX_PACKING_CFG1, 0);
-+		}
-+		if (v == 3) {
-+			wr(gt.se, GENI_FORCE_DEFAULT, 0);
-+		}
-+		if (v == 4) {
-+			gt_prefill = true;
-+		}
-+		uint8_t r[8] = { 0 };
-+		wr(gt.se, SE_SPI_LOOPBACK, 1);
-+		gd.lv_err[v] = gt_spi_xfer(tp, r, 8);
-+		wr(gt.se, SE_SPI_LOOPBACK, 0);
-+		gd.lv_same[v] = 0;
-+		for (int i = 0; i < 8; i++) {
-+			gd.lv_same[v] += r[i] == tp[i];
-+		}
-+		memcpy(gd.lv_rx[v], r, 4);
-+		gd.lv_irq[v] = gt_x_irq;
-+		gd.lv_txw[v] = gt_x_txw;
-+		gd.lv_rxw[v] = gt_x_rxw;
-+		/* back to the normal configuration */
-+		gt_fifo_bpw = 4;
-+		gt_prefill = false;
-+		wr(gt.se, SE_GENI_TX_PACKING_CFG0, PACK0);
-+		wr(gt.se, SE_GENI_TX_PACKING_CFG1, PACK1);
-+		wr(gt.se, SE_GENI_RX_PACKING_CFG0, PACK0);
-+		wr(gt.se, SE_GENI_RX_PACKING_CFG1, PACK1);
-+		wr(gt.se, GENI_FORCE_DEFAULT, 1);
-+	}
-+	printf("GINKGO TOUCH: LOOPBACK %s  [%02x %02x %02x %02x %02x %02x %02x %02x] (%d)\n",
-+	    !e && same == 8 ? "OK" : "BAD", rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7], e);
-+
-+	uint32_t div0 = gt_div;
-+	static const uint32_t divs[2] = { 3, 12 };
-+	for (int d = 0; d < 2; d++) {
-+		gt_set_div(divs[d]);
-+		nvt_bootloader_reset();
-+		uint8_t b[18] = { 0 };
-+		nvt_set_page(NVT_EVENT_BUF_ADDR);
-+		b[0] = 0x00;
-+		e = nvt_read(b, 17);
-+		unsigned nz = 0;
-+		for (int i = 1; i <= 16; i++) {
-+			nz += b[i] != 0;
-+		}
-+		uint8_t w[9] = { 0x10, 0xa5, 0x5a, 0x3c, 0xc3, 0x69, 0x96, 0x0f, 0xf0 };
-+		int ew = nvt_write(w, 9);
-+		uint8_t r[10] = { 0x10 };
-+		int er = nvt_read(r, 9);
-+		same = 0;
-+		for (int i = 1; i <= 8; i++) {
-+			same += r[i] == w[i];
-+		}
-+		gd.sr_same[d] = same;
-+		gd.sr_nz[d] = nz;
-+		gd.sr_err[d] = e ? e : (ew ? ew : er);
-+		printf("GINKGO TOUCH: %u Hz SRAM RW %s  same %u/8 [%02x %02x %02x %02x] sram nonzero %u/16 (%d %d %d)\n",
-+		    19200000u / divs[d], !ew && !er && same == 8 ? "OK" : "BAD", same, r[1], r[2], r[3], r[4],
-+		    nz, e, ew, er);
-+	}
-+	gt_set_div(div0);
-+}
-+
++/* nvt_ts_check_chip_ver_trim: NT36672A trim id at 0x1F64E (mask 1 0 0 1 1 1). */
 +static int
 +nvt_check_chip(void)
 +{
-+	static const char *const tags[2][4] = {
-+		{ "cs LOW mode 0", "cs LOW mode 1", "cs LOW mode 2", "cs LOW mode 3" },
-+		{ "cs HIGH mode 0", "cs HIGH mode 1", "cs HIGH mode 2", "cs HIGH mode 3" },
-+	};
-+	uint32_t first = gt_cs_high ? 1u : 0u;
-+	nvt_eng_reset();
-+	gt_sleep_ms(10);
-+	if (nvt_check_chip_once(5, tags[first][0]) == 0) {
-+		return 0;
-+	}
-+	gt_diag();
-+	/* Diagnostic sweep: other chip-select polarity and SPI modes. */
-+	for (unsigned c = 0; c < 2; c++) {
-+		uint32_t cs = c == 0 ? first : !first;
-+		for (unsigned m = 0; m < 4; m++) {
-+			if (c == 0 && m == 0) {
-+				continue;
-+			}
-+			gt_spi_mode(cs, m);
-+			nvt_eng_reset();
-+			if (nvt_check_chip_once(2, tags[cs][m]) == 0) {
-+				return 0;
-+			}
++	uint8_t b[8] = { 0 };
++	int e = 0;
++	for (int retry = 0; retry < 5; retry++) {
++		nvt_bootloader_reset();
++		nvt_set_page(0x1F600);
++		bzero(b, sizeof(b));
++		b[0] = 0x4e;
++		e = nvt_read(b, 7);
++		if (!e && b[1] == 0x0a && b[4] == 0x72 && b[5] == 0x66 && b[6] == 0x03) {
++			printf("GINKGO TOUCH: chip NT36672A  [%02x %02x %02x %02x %02x %02x]\n",
++			    b[1], b[2], b[3], b[4], b[5], b[6]);
++			return 0;
 +		}
++		gt_sleep_ms(10);
 +	}
++	printf("GINKGO TOUCH: NO CHIP  [%02x %02x %02x %02x %02x %02x] (%d)\n",
++	    b[1], b[2], b[3], b[4], b[5], b[6], e);
 +	return ENODEV;
 +}
 +
@@ -1731,25 +1553,6 @@ index 0000000..ab71588
 +
 +	int e = nvt_check_chip();
 +	if (e) {
-+		printf("GINKGO TOUCH: NO CHIP in any cs/mode; stopping\n");
-+		/* Repeat the findings so a camera can't miss them (3 min). */
-+		for (int i = 0; i < 18; i++) {
-+			gt_sleep_ms(10000);
-+			printf("TOUCH SUMMARY %d  (id %02x %02x %02x %02x %02x %02x)\n", i,
-+			    gd.id[0], gd.id[1], gd.id[2], gd.id[3], gd.id[4], gd.id[5]);
-+			for (int v = 0; v < 5; v++) {
-+				uint32_t q = gd.lv_irq[v];
-+				printf("LB %d %-13s %s rx %02x %02x %02x %02x tx%u rx%u %s%s%s%s%s e%d\n", v, gt_lv_name[v],
-+				    gd.lv_same[v] == 8 && !gd.lv_err[v] ? "OK " : "BAD", gd.lv_rx[v][0], gd.lv_rx[v][1],
-+				    gd.lv_rx[v][2], gd.lv_rx[v][3], gd.lv_txw[v], gd.lv_rxw[v],
-+				    (q & M_CMD_DONE) ? "DONE " : "", (q & M_TX_WM) ? "TXWM " : "",
-+				    (q & M_RX_WM) ? "RXWM " : "", (q & M_RX_LAST) ? "RXLAST " : "",
-+				    (q & M_ERRORS) ? "ERR " : "", gd.lv_err[v]);
-+			}
-+			printf("SRAM 6M %s %u/8 nz%u | 1M %s %u/8 nz%u\n",
-+			    gd.sr_same[0] == 8 && !gd.sr_err[0] ? "OK" : "BAD", gd.sr_same[0], gd.sr_nz[0],
-+			    gd.sr_same[1] == 8 && !gd.sr_err[1] ? "OK" : "BAD", gd.sr_same[1], gd.sr_nz[1]);
-+		}
 +		thread_terminate(current_thread());
 +	}
 +	uint64_t t0 = mach_absolute_time(), ns;
@@ -1758,6 +1561,10 @@ index 0000000..ab71588
 +	printf("GINKGO TOUCH: firmware download %s (%d) in %llu ms\n", e ? "FAILED" : "ok", e,
 +	    ns / NSEC_PER_MSEC);
 +	if (e) {
++		for (int i = 0; i < 18; i++) {
++			gt_sleep_ms(10000);
++			printf("TOUCH STATUS: chip NT36672A, firmware download FAILED (%d)\n", e);
++		}
 +		thread_terminate(current_thread());
 +	}
 +	/* FW info: version, x/y resolution, max touch */
@@ -1769,8 +1576,13 @@ index 0000000..ab71588
 +	}
 +
 +	uint8_t pt[NVT_POINT_LEN + 2];
-+	unsigned errors = 0, events = 0;
++	unsigned errors = 0, events = 0, loops = 0, touches = 0;
 +	for (;;) {
++		/* camera-proof status line every ~10 s for the first 3 minutes */
++		if ((++loops % 1000u) == 0 && loops <= 18000u) {
++			printf("TOUCH STATUS: chip NT36672A, firmware ok, reads %u, read errors %u, touches %u\n",
++			    loops, errors, touches);
++		}
 +		pt[0] = 0;
 +		if (nvt_set_page(NVT_EVENT_BUF_ADDR) || nvt_read(pt, NVT_POINT_LEN + 1)) {
 +			if ((errors++ % 500u) == 0) {
@@ -1782,6 +1594,7 @@ index 0000000..ab71588
 +				printf("GINKGO TOUCH: event %02x %02x %02x %02x %02x %02x\n",
 +				    pt[1], pt[2], pt[3], pt[4], pt[5], pt[6]);
 +			}
++			touches += (pt[1] >> 3) && (pt[1] >> 3) <= NVT_MAX_FINGERS && ((pt[1] & 7u) == 1 || (pt[1] & 7u) == 2);
 +			gt_report(pt + 1);
 +		}
 +		gt_sleep_ms(10);

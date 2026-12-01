@@ -421,7 +421,11 @@ static void show_panel_args(uint64_t dtb)
 	if (!shown)
 		con_str("PANEL", "no dsi/panel word in bootargs");
 	con_skip();
+#ifdef SPITEST
+	delay_ms(3000);
+#else
 	delay_ms(15000);
+#endif
 }
 
 void shim_main(uint64_t dtb)
@@ -445,6 +449,14 @@ void shim_main(uint64_t dtb)
 	con_skip();
 
 	show_panel_args(dtb);
+
+#ifdef SPITEST
+	/* Touch SPI bring-up experiment, then straight back to fastboot. */
+	stage = "spitest";
+	extern void spi_test(void);
+	spi_test();
+	reset(40);
+#endif
 
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
 	stage = "loader";
