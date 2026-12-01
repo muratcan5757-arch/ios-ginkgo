@@ -2236,7 +2236,7 @@ index 2545cf9..beef4f9 100644
  		return false;
  	}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..2d3d1ea 100644
+index a62416c..c48dc64 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -86,6 +86,54 @@ class IOMobileFramebuffer : public IOService {
@@ -2294,15 +2294,27 @@ index a62416c..2d3d1ea 100644
  OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
  
  class IOMobileFramebufferUserClient;
-@@ -115,6 +163,7 @@ public:
+@@ -115,6 +163,19 @@ public:
  	bool          fDirty;
  	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
  	bool          fPowerOff;      /* RequestPowerChange(0) */
 +	bool          fKeepOn;        /* boot-arg sweetfb_keepon=1: ignore display off */
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	/* sweetfb_zerocopy=1: the MDP scans a contiguous iOS surface directly. */
++	bool          fZeroCopy;
++	vm_offset_t   fMdpPipe;       /* scanning SSPP registers, or 0 */
++	uint32_t      fPipeFlush;     /* its CTL_FLUSH bit */
++	vm_offset_t   fMdp;
++	uint32_t      fSaved[4];      /* SRC_IMG_SIZE, SRC_XY, SRC0_ADDR, YSTRIDE0 */
++	SweetSurface *fScanSurface;   /* surface being scanned (retained), or NULL */
++	uint64_t      fZcFrames, fCopyFrames;
++	bool scanSurface(SweetSurface *s, int32_t sx, int32_t sy);
++	void scanPanel(void);
++#endif
  	uint32_t      fFadeStep;      /* fade-out steps done while off */
  
  	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-@@ -168,6 +217,14 @@ AppleCLCD::start(IOService *provider)
+@@ -168,6 +229,14 @@ AppleCLCD::start(IOService *provider)
  	}
  	int native = 0;
  	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -2317,11 +2329,36 @@ index a62416c..2d3d1ea 100644
  	fLogicalW = fWidth;
  	fLogicalH = fHeight;
  	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
-@@ -176,6 +233,15 @@ AppleCLCD::start(IOService *provider)
+@@ -176,6 +245,40 @@ AppleCLCD::start(IOService *provider)
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
 +#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	{
++		int zc = 0;
++		PE_parse_boot_argn("sweetfb_zerocopy", &zc, sizeof(zc));
++		fZeroCopy = false;
++		fMdp = zc ? ml_io_map(0x05e00000, 0x30000) : 0;
++		static const uint32_t pipes[3] = { 0x5000, 0x25000, 0x27000 };
++		static const uint32_t bits[3] = { 1u << 0, 1u << 11, 1u << 12 };
++		for (int i = 0; fMdp && i < 3; i++) {
++			volatile uint32_t *pr = (volatile uint32_t *)(fMdp + pipes[i]);
++			if (pr[0x14 / 4] == (uint32_t)fPhys) {
++				fMdpPipe = fMdp + pipes[i];
++				fPipeFlush = bits[i];
++				fSaved[0] = pr[0x04 / 4];
++				fSaved[1] = pr[0x08 / 4];
++				fSaved[2] = pr[0x14 / 4];
++				fSaved[3] = pr[0x24 / 4];
++				fZeroCopy = true;
++				IOLog("SWEET FB: zero-copy on: pipe %d img 0x%x xy 0x%x src 0x%x ystride 0x%x\n",
++				    i, fSaved[0], fSaved[1], fSaved[2], fSaved[3]);
++			}
++		}
++		if (zc && !fZeroCopy) {
++			IOLog("SWEET FB: zero-copy off: no MDP pipe scans 0x%llx\n", fPhys);
++		}
++	}
 +	{
 +		int rbswap = 0;
 +		PE_parse_boot_argn("sweetfb_rbswap", &rbswap, sizeof(rbswap));
@@ -2333,7 +2370,125 @@ index a62416c..2d3d1ea 100644
  	fLock = IOLockAlloc();
  	fClients = OSArray::withCapacity(4);
  	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
-@@ -535,6 +601,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -225,6 +328,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+ 	if (fb->fPowerOff) {
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++		if (fb->fZeroCopy) {
++			fb->scanPanel();
++		}
++#endif
+ 		/* Fade out: halve every channel each vsync, then black, then idle. */
+ 		uint32_t step = fb->fFadeStep;
+ 		if (step <= 6) {
+@@ -289,6 +397,61 @@ get32(const uint8_t *p, uint32_t off)
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++
++static void
++ginkgo_pipe_flush(vm_offset_t mdp, uint32_t bit)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (uint32_t c = 0; c < 6; c++) {
++		*(volatile uint32_t *)(mdp + 0x2000 + 0x200 * c + 0x18) = bit;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* Point the scanning pipe at a contiguous surface (crop at sx,sy). */
++bool
++AppleCLCD::scanSurface(SweetSurface *s, int32_t sx, int32_t sy)
++{
++	uintptr_t kva = s->kernelAddress();
++	uint64_t pa = s->contigPA + s->offset;
++	if (!kva || (pa & 63) || (s->bytesPerRow & 63) || s->bytesPerRow > 0xffff) {
++		return false;
++	}
++	/* The CPU drew through the cache; the MDP reads RAM. */
++	FlushPoC_DcacheRegion(kva + s->offset, (size_t)s->bytesPerRow * s->height);
++	volatile uint32_t *pr = (volatile uint32_t *)fMdpPipe;
++	pr[0x04 / 4] = (s->height << 16) | (s->width & 0xffff);
++	pr[0x08 / 4] = ((uint32_t)sy << 16) | ((uint32_t)sx & 0xffff);
++	pr[0x24 / 4] = (fSaved[3] & 0xffff0000u) | s->bytesPerRow;
++	pr[0x14 / 4] = (uint32_t)pa;
++	ginkgo_pipe_flush(fMdp, fPipeFlush);
++	if (fScanSurface != s) {
++		s->retain();
++		OSSafeReleaseNULL(fScanSurface);
++		fScanSurface = s;
++	}
++	return true;
++}
++
++/* Back to the panel buffer (copy path, console, fades). */
++void
++AppleCLCD::scanPanel(void)
++{
++	if (fScanSurface == NULL) {
++		return;
++	}
++	volatile uint32_t *pr = (volatile uint32_t *)fMdpPipe;
++	pr[0x04 / 4] = fSaved[0];
++	pr[0x08 / 4] = fSaved[1];
++	pr[0x24 / 4] = fSaved[3];
++	pr[0x14 / 4] = fSaved[2];
++	ginkgo_pipe_flush(fMdp, fPipeFlush);
++	OSSafeReleaseNULL(fScanSurface);
++}
++#endif
++
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
+  * A swap only records the frame: copying 10 MB into the panel on every
+@@ -324,6 +487,43 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	if (fZeroCopy) {
++		uint32_t n = 0, only = 0;
++		for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++			if ((mask & (1u << layer)) && get32(rec, 0x54 + 4 * layer) != 0) {
++				n++;
++				only = layer;
++			}
++		}
++		bool done = false;
++		if (n == 1) {
++			SweetSurface *s = sweet_surface_copy(get32(rec, 0x54 + 4 * only));
++			const uint8_t *a = rec + 0x64 + 16 * only;
++			const uint8_t *b = rec + 0xc4 + 16 * only;
++			int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++			int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++			/* full logical screen, 1:1: crop the panel window out of it */
++			int32_t px = sx + fOffX - dx, py = sy + fOffY - dy;
++			if (s != NULL && s != fSurface && s->contigPA && s->bytesPerElement == 4 &&
++			    s->elementWidth == 1 && s->elementHeight == 1 && px >= 0 && py >= 0 &&
++			    px + (int32_t)fWidth <= (int32_t)s->width && py + (int32_t)fHeight <= (int32_t)s->height) {
++				done = scanSurface(s, px, py);
++			}
++			OSSafeReleaseNULL(s);
++		}
++		if (done) {
++			if ((++fZcFrames % 600) == 1) {
++				IOLog("SWEET FB: zero-copy frames %llu, copied frames %llu\n", fZcFrames, fCopyFrames);
++			}
++			return;
++		}
++		scanPanel();
++		if ((++fCopyFrames % 600) == 1) {
++			IOLog("SWEET FB: copied frames %llu (layers %u), zero-copy frames %llu\n", fCopyFrames, n, fZcFrames);
++		}
++	}
++#endif
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -535,6 +735,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
@@ -2344,6 +2499,73 @@ index a62416c..2d3d1ea 100644
  			IOLockLock(fFB->fLock);
  			if (off != fFB->fPowerOff) {
  				fFB->fPowerOff = off;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..9faf390 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -26,6 +26,7 @@
+  * ignored (logged once per selector).
+  */
+ #include "SweetSurface.h"
++#include <pexpert/pexpert.h>
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -688,6 +689,30 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++			/*
++			 * sweetfb_zerocopy=1: full-screen-sized surfaces come from physically
++			 * contiguous RAM below 4 GiB so the MDP can scan them out directly
++			 * (SweetFramebuffer present). Falls back to a normal buffer.
++			 */
++			static int zc = -1;
++			if (zc < 0) {
++				int v = 0;
++				PE_parse_boot_argn("sweetfb_zerocopy", &v, sizeof(v));
++				zc = v != 0;
++			}
++			if (zc && s->allocSize >= 4u * 1024 * 1024) {
++				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++				    s->allocSize, 0x00000000fffff000ULL);
++				if (mem != NULL) {
++					IOByteCount seg = 0;
++					addr64_t pa = mem->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
++					s->contigPA = (seg >= s->allocSize) ? pa : 0;
++				}
++			}
++			if (mem == NULL)
++#endif
+ 			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+ 		}
+@@ -707,9 +732,9 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		sweet_surface_creates_logged++;
+-		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
++		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u pa 0x%llx -> 0x%x\n",
+ 		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+-		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
++		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), s->contigPA, ret);
+ 	}
+ 	props->release();
+ 	if (ret != kIOReturnSuccess) {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index fbcdfac..cef1cd8 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -36,6 +36,7 @@ public:
+ 	struct sweet_surface_plane planes[SWEET_SURFACE_MAX_PLANES];
+ 
+ 	IOMemoryDescriptor       *memory;       /* pixels (buffer or physical) */
++	uint64_t                  contigPA;     /* ginkgo zero-copy: physically contiguous pixels, else 0 */
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
 index 27bc49d..10e4864 100644
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
