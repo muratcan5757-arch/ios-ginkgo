@@ -2236,10 +2236,10 @@ index 2545cf9..beef4f9 100644
  		return false;
  	}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..55fa1b2 100644
+index a62416c..2d3d1ea 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -86,6 +86,47 @@ class IOMobileFramebuffer : public IOService {
+@@ -86,6 +86,54 @@ class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
  };
  
@@ -2249,11 +2249,11 @@ index a62416c..55fa1b2 100644
 + * ginkgo: iOS renders red and blue swapped relative to the format ABL left
 + * in the MDP source pipe. Instead of swapping 4 bytes per pixel on every
 + * copy, swap the R and B components in the scanning pipe's SRC_UNPACK_PATTERN
-+ * (bytes 1 and 2) and flush that pipe on every CTL (only the active path
++ * (bytes 0 and 2) and flush that pipe on every CTL (only the active path
 + * latches it). Boot-arg sweetfb_rbswap=1; one register per pipe, no copies.
 + */
 +static void
-+ginkgo_mdp_rbswap(uint64_t fb_pa)
++ginkgo_mdp_rbswap(uint64_t fb_pa, int mode)
 +{
 +	vm_offset_t mdp = ml_io_map(0x05e00000, 0x30000);
 +	if (!mdp) {
@@ -2269,7 +2269,14 @@ index a62416c..55fa1b2 100644
 +			continue;
 +		}
 +		uint32_t fmt = p[0x30 / 4], unpack = p[0x34 / 4];
-+		uint32_t sw = (unpack & 0xff0000ffu) | ((unpack >> 8) & 0xff00u) | ((unpack << 8) & 0xff0000u);
++		/*
++		 * Byte n of SRC_UNPACK_PATTERN names the component of memory byte n
++		 * (ARGB8888 = 0x03020001: B G R A). On the phone mode 2 (bytes 1/2)
++		 * turned red into green; mode 1 swaps bytes 0 and 2 (R <-> B).
++		 */
++		uint32_t sw = mode == 2 ?
++		    (unpack & 0xff0000ffu) | ((unpack >> 8) & 0xff00u) | ((unpack << 8) & 0xff0000u) :
++		    (unpack & 0xff00ff00u) | ((unpack >> 16) & 0xffu) | ((unpack & 0xffu) << 16);
 +		p[0x34 / 4] = sw;
 +		__asm__ volatile ("dsb sy" ::: "memory");
 +		for (uint32_t c = 0; c < 6; c++) {
@@ -2287,7 +2294,7 @@ index a62416c..55fa1b2 100644
  OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
  
  class IOMobileFramebufferUserClient;
-@@ -115,6 +156,7 @@ public:
+@@ -115,6 +163,7 @@ public:
  	bool          fDirty;
  	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
  	bool          fPowerOff;      /* RequestPowerChange(0) */
@@ -2295,7 +2302,7 @@ index a62416c..55fa1b2 100644
  	uint32_t      fFadeStep;      /* fade-out steps done while off */
  
  	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-@@ -168,6 +210,14 @@ AppleCLCD::start(IOService *provider)
+@@ -168,6 +217,14 @@ AppleCLCD::start(IOService *provider)
  	}
  	int native = 0;
  	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -2310,7 +2317,7 @@ index a62416c..55fa1b2 100644
  	fLogicalW = fWidth;
  	fLogicalH = fHeight;
  	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
-@@ -176,6 +226,15 @@ AppleCLCD::start(IOService *provider)
+@@ -176,6 +233,15 @@ AppleCLCD::start(IOService *provider)
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
@@ -2319,14 +2326,14 @@ index a62416c..55fa1b2 100644
 +		int rbswap = 0;
 +		PE_parse_boot_argn("sweetfb_rbswap", &rbswap, sizeof(rbswap));
 +		if (rbswap) {
-+			ginkgo_mdp_rbswap(fPhys);
++			ginkgo_mdp_rbswap(fPhys, rbswap);
 +		}
 +	}
 +#endif
  	fLock = IOLockAlloc();
  	fClients = OSArray::withCapacity(4);
  	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
-@@ -535,6 +594,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -535,6 +601,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
