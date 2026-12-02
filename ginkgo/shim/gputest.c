@@ -69,11 +69,8 @@ static uint32_t gdsc_on(uintptr_t gdscr)
 	return rd(gdscr);
 }
 
-void gpu_test(void)
+static int gpu_power(void)
 {
-	con_clear(BLUE);
-	con_str("GPUTEST", "Adreno 610 power-up");
-
 	con_str("STEP", "1 GCC gpu clocks");
 	wr(GCC + 0x79004, rd(GCC + 0x79004) | (1u << 15) | (1u << 16));
 	uint32_t c0 = branch_on(GCC + 0x36004);	/* gcc_gpu_cfg_ahb */
@@ -94,7 +91,7 @@ void gpu_test(void)
 	con_hex2("GDSC", "cx=", cx, "gx=", gx);
 	if (!(cx & (1u << 31)) || !(gx & (1u << 31))) {
 		con_str("STOP", "GDSC did not power on");
-		return;
+		return 0;
 	}
 
 	con_str("STEP", "3 core clock 200 MHz");
@@ -109,6 +106,15 @@ void gpu_test(void)
 	con_hex2("RCG", "cmd=", rd(GPUCC + 0x101c), "cfg=", rd(GPUCC + 0x1020));
 	con_hex2("CORE", "gx=", g3, "cx=", c3);
 	udelay(1000);
+	return 1;
+}
+
+void gpu_test(void)
+{
+	con_clear(BLUE);
+	con_str("GPUTEST", "Adreno 610 power-up");
+	if (!gpu_power())
+		return;
 
 	con_str("STEP", "4 GPU registers");
 	con_hex2("RBBM", "status=", rd(A6XX(RBBM_STATUS)), "clkcntl=", rd(A6XX(RBBM_CLOCK_CNTL)));
@@ -128,4 +134,47 @@ void gpu_test(void)
 	con_hex2("CYCLES", "t0=", p0, "t10ms=", p1);
 	con_hex2("CYCLES", "delta=", p1 - p0, "MHz~=", (p1 - p0) / 10000);
 	con_str("GPUTEST", "done");
+}
+
+/*
+ * GPUSMMU: power the GPU, then dump its own SMMU (kgsl-iommu @ 0x59a0000,
+ * ARM SMMUv2: sCR0 0x0, sIDR0/1 0x20/0x24, SMRn 0x800, S2CRn 0xc00; context
+ * banks start after the global space). Last, try RBBM_SECVID_TRUST_CNTL = 0
+ * (Linux does that when no zap shader can be loaded; may be blocked).
+ */
+#define GSMMU		0x059a0000UL
+#define RBBM_SECVID_TRUST_CNTL	0xf400
+
+void gpu_smmu_test(void)
+{
+	con_clear(BLUE);
+	con_str("GPUSMMU", "Adreno 610 IOMMU state");
+	if (!gpu_power())
+		return;
+	/*
+	 * kgsl_smmu is "qcom,skip-init": hyp/TZ own the global space (reading
+	 * sCR0 hung the phone). KGSL only touches the context banks, CB0 at
+	 * +0x8000 (gfx3d_user "qcom,gpu-offset" 0xa8000 from the GPU base).
+	 */
+	con_str("STEP", "5 GPU SMMU context banks");
+	for (uint32_t c = 0; c < 3; c++) {
+		uintptr_t cb = GSMMU + 0x8000 + 0x1000 * c;
+		char lbl[8] = { 'C', 'B', "0123456789"[c], 0, 0, 0, 0, 0 };
+		con_str("READ", lbl);
+		con_hex2(lbl, "sctlr=", rd(cb + 0x0), "tcr=", rd(cb + 0x30));
+		con_hex2(lbl, "ttbr0=", rd(cb + 0x20), "hi=", rd(cb + 0x24));
+		con_hex2(lbl, "fsr=", rd(cb + 0x58), "far=", rd(cb + 0x60));
+	}
+	con_str("STEP", "6 SECVID_TRUST_CNTL");
+	con_hex2("SECVID", "was=", rd(A6XX(RBBM_SECVID_TRUST_CNTL)), "", 0);
+	wr(A6XX(RBBM_SECVID_TRUST_CNTL), 0);
+	udelay(100);
+	con_hex2("SECVID", "now=", rd(A6XX(RBBM_SECVID_TRUST_CNTL)), "", 0);
+	con_str("GPUSMMU", "done");
+}
+
+int gpu_power_public(void);
+int gpu_power_public(void)
+{
+	return gpu_power();
 }
