@@ -92,6 +92,11 @@ static int gpu_power(void)
 	wr(GCC + 0x7900c, rd(GCC + 0x7900c) | (1u << 4));
 	wr(GCC + 0x36044, rd(GCC + 0x36044) | 1);
 	con_hex2("AXI", "bimc_gpu=", rd(GCC + 0x71154), "xo=", rd(GCC + 0x36044));
+	/* KGSL alt_mem_iface_clk = GCC_SYS_NOC_COMPUTE_SF_AXI_CLK (0x1050c, CLK_IS_CRITICAL):
+	 * the GPU/CDSP compute NoC path into BIMC */
+	uint32_t sf0 = rd(GCC + 0x1050c);
+	uint32_t sf1 = branch_on(GCC + 0x1050c);
+	con_hex2("SF AXI", "was=", sf0, "now=", sf1);
 
 	con_str("STEP", "2 GPU CC + GDSC");
 	con_hex2("GPUCC", "ahb=", rd(GPUCC + 0x1078), "cxgdsc=", rd(GPUCC + 0x106c));
