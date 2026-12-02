@@ -251,6 +251,46 @@ static int zap_load(void)
 	return (rc || r1) ? -1 : 0;
 }
 
+/*
+ * GPU SMMU context bank 0 (kgsl gfx3d_user, 0x059a8000): AArch64 stage-1,
+ * 4K granule, 32-bit VA (T0SZ 32, walk starts at level 1), identity map of
+ * 0x40000000-0xffffffff in 1 GB blocks (normal WB, inner shareable).
+ * ARM SMMUv2 CB registers: SCTLR 0x0, TCR2 0x10, TTBR0 0x20, TCR 0x30,
+ * MAIR0 0x38, FSR 0x58, FAR 0x60, FSYNR0 0x68, TLBIALL 0x618,
+ * TLBSYNC 0x7f0, TLBSTATUS 0x7f4. The global CBAR/S2CR (hyp-owned) are
+ * not touched.
+ */
+#define GCB0		0x059a8000UL
+#define PGT_PA		(BUF + 0x50000)
+
+static void gpu_smmu_cb0(void)
+{
+	volatile uint64_t *l1 = (volatile uint64_t *)PGT_PA;
+	for (int i = 0; i < 512; i++)
+		l1[i] = 0;
+	for (uint64_t i = 1; i < 4; i++)
+		l1[i] = (i << 30) | 0x741;	/* block, AttrIndx 0, AP 01, SH inner, AF */
+	__asm__ volatile("dsb sy" ::: "memory");
+	con_hex2("CB0 was", "sctlr=", rd(GCB0 + 0x0), "tcr=", rd(GCB0 + 0x30));
+	wr(GCB0 + 0x0, 0);				/* off while reprogramming */
+	wr(GCB0 + 0x38, 0x000004ff);			/* MAIR0: attr0 normal WB, attr1 device */
+	wr(GCB0 + 0x3c, 0);
+	wr(GCB0 + 0x10, 0x1);				/* TCR2: PASize 36 bit */
+	/* TCR: T0SZ 32, IRGN0 WB(1), ORGN0 WB(1), SH0 inner(3), TG0 4K, EPD1 */
+	wr(GCB0 + 0x30, 32 | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23));
+	wr(GCB0 + 0x20, (uint32_t)PGT_PA);
+	wr(GCB0 + 0x24, 0);
+	wr(GCB0 + 0x58, 0xffffffff);			/* clear FSR */
+	wr(GCB0 + 0x618, 0);				/* TLBIALL */
+	wr(GCB0 + 0x7f0, 0);				/* TLBSYNC */
+	for (int i = 0; i < 1000 && (rd(GCB0 + 0x7f4) & 1); i++)
+		udelay(10);
+	wr(GCB0 + 0x0, 1u | (1u << 5));			/* M, CFRE */
+	udelay(100);
+	con_hex2("CB0 now", "sctlr=", rd(GCB0 + 0x0), "tcr=", rd(GCB0 + 0x30));
+	con_hex2("CB0 now", "ttbr0=", rd(GCB0 + 0x20), "tlbst=", rd(GCB0 + 0x7f4));
+}
+
 extern int gpu_power_public(void);
 
 void gpu_cp_test(void)
@@ -345,6 +385,9 @@ void gpu_cp_test(void)
 	wr(A6XX(CP_AHB_CNTL), 0x1);
 	wr(A6XX(CP_PROTECT_CNTL), 0);
 
+	con_str("STEP", "GPU SMMU CB0 page table");
+	gpu_smmu_cb0();
+
 	con_str("STEP", "SQE + ring");
 	copy(SQE_PA, a630_sqe_fw + 4, a630_sqe_fw_len - 4);
 	con_hex2("SQE", "ver=", le32(a630_sqe_fw), "len=", a630_sqe_fw_len);
@@ -377,6 +420,8 @@ void gpu_cp_test(void)
 	emit(0);
 	emit(0xc0ffee01);
 	int ok = kick("CP1");
+	con_hex2("CB0", "fsr=", rd(GCB0 + 0x58), "far=", rd(GCB0 + 0x60));
+	con_hex2("CB0", "fsynr0=", rd(GCB0 + 0x68), "status3=", rd(A6XX(0x213)));
 	for (int pass = 0; pass < 2; pass++) {
 		uint32_t v[6];
 		wr(A6XX(0x908), 0);			/* CP_SQE_STAT_ADDR */
@@ -392,6 +437,7 @@ void gpu_cp_test(void)
 	con_hex2("MEM1", "val=", m1, "want=", 0xc0ffee01);
 	con_str("RESULT1", m1 == 0xc0ffee01 ? "GPU EXECUTED OUR PACKET" : (ok ? "CP ran, no write" : "CP stuck"));
 
+#ifndef NOZAP
 	con_str("STEP", "zap shader via TZ");
 	if (zap_load() == 0) {
 		emit(pkt7(CP_SET_SECURE_MODE, 1));
@@ -406,5 +452,6 @@ void gpu_cp_test(void)
 		con_hex2("MEM2", "val=", m2, "trust=", rd(A6XX(SECVID_TRUST_CNTL)));
 		con_str("RESULT2", m2 == 0xc0ffee02 ? "NON-SECURE MODE OK" : "no write after zap");
 	}
+#endif
 	con_str("GPUCP", "done");
 }

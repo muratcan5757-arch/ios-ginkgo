@@ -63,6 +63,11 @@ static uint32_t branch_on(uintptr_t cbcr)
 /* GDSCR: bit 0 SW_COLLAPSE (1 = off), bit 31 PWR_ON. */
 static uint32_t gdsc_on(uintptr_t gdscr)
 {
+	/* power-cycle: collapse first so it comes up with the clocks running */
+	wr(gdscr, rd(gdscr) | 1u);
+	for (int i = 0; i < 1000 && (rd(gdscr) & (1u << 31)); i++)
+		udelay(10);
+	udelay(100);
 	wr(gdscr, rd(gdscr) & ~1u);
 	for (int i = 0; i < 1000 && !(rd(gdscr) & (1u << 31)); i++)
 		udelay(10);
@@ -78,6 +83,15 @@ static int gpu_power(void)
 	uint32_t c2 = branch_on(GCC + 0x36018);	/* gcc_gpu_snoc_dvm_gfx */
 	con_hex2("GCC", "ahb=", c0, "memnoc=", c1);
 	con_hex2("GCC", "snoc=", c2, "vote=", rd(GCC + 0x79004));
+	/*
+	 * Qualcomm GDSCs need the domain's clocks running when they power up so
+	 * the reset synchronisers clear: enable the GPU AXI (bimc_gpu_axi), qmip
+	 * and throttle_xo, and the GPU CC branches, before (re)powering CX/GX.
+	 */
+	wr(GCC + 0x71154, rd(GCC + 0x71154) | 1);
+	wr(GCC + 0x7900c, rd(GCC + 0x7900c) | (1u << 4));
+	wr(GCC + 0x36044, rd(GCC + 0x36044) | 1);
+	con_hex2("AXI", "bimc_gpu=", rd(GCC + 0x71154), "xo=", rd(GCC + 0x36044));
 
 	con_str("STEP", "2 GPU CC + GDSC");
 	con_hex2("GPUCC", "ahb=", rd(GPUCC + 0x1078), "cxgdsc=", rd(GPUCC + 0x106c));
@@ -86,8 +100,14 @@ static int gpu_power(void)
 	branch_on(GPUCC + 0x108c);			/* cx_snoc_dvm */
 	branch_on(GPUCC + 0x109c);			/* cxo */
 	wr(GPUCC + 0x5000, rd(GPUCC + 0x5000) | 1);	/* hlos1 vote gpu smmu */
+	branch_on(GPUCC + 0x1098);			/* cx_gmu */
+	wr(GPUCC + 0x1020, (rd(GPUCC + 0x1020) & ~0x71fu) | (5u << 8) | (2 * 3 - 1));
+	wr(GPUCC + 0x101c, rd(GPUCC + 0x101c) | 1);
+	for (int i = 0; i < 1000 && (rd(GPUCC + 0x101c) & 1); i++)
+		udelay(10);
 	uint32_t cx = gdsc_on(GPUCC + 0x106c);
 	uint32_t gx = gdsc_on(GPUCC + 0x100c);
+	branch_on(GPUCC + 0x1054);			/* gx_gfx3d once GX is up */
 	con_hex2("GDSC", "cx=", cx, "gx=", gx);
 	if (!(cx & (1u << 31)) || !(gx & (1u << 31))) {
 		con_str("STOP", "GDSC did not power on");
