@@ -453,6 +453,13 @@ void shim_main(uint64_t dtb)
 #ifdef GPUCP
 	stage = "gpucp";
 	extern void gpu_cp_test(void);
+#ifdef WITHRPM
+	extern void rpm_gpu_votes(void);
+	con_clear(BLUE);
+	rpm_gpu_votes();
+	con_str("NEXT", "GPU CP test in 8 s");
+	delay_ms(8000);
+#endif
 	gpu_cp_test();
 	reset(40);
 #endif
