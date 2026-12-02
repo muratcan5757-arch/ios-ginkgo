@@ -2567,7 +2567,7 @@ index fbcdfac..cef1cd8 100644
  	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
  	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
-index 27bc49d..10e4864 100644
+index 27bc49d..d4b5efa 100644
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
 @@ -21,6 +21,7 @@
@@ -2578,7 +2578,15 @@ index 27bc49d..10e4864 100644
  
  #include "IOHIDEventService.h"
  #include "IOHIDEventServiceUserClient.h"
-@@ -434,10 +435,11 @@ SweetHIDTouch::start(IOService *provider)
+@@ -368,6 +369,7 @@ protected:
+ private:
+ 	IOLock *fLock;
+ 	int fLogicalW, fLogicalH, fOffX, fOffY;
++	int fEdge;      /* panel px at each edge stretched over the cropped margin */
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+@@ -434,10 +436,22 @@ SweetHIDTouch::start(IOService *provider)
  	}
  	int native = 0;
  	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -2591,9 +2599,65 @@ index 27bc49d..10e4864 100644
 +	fLogicalH = native ? SWEET_FB_HEIGHT : 2436;
 +	fOffX = (fLogicalW - SWEET_FB_WIDTH) / 2;
 +	fOffY = (fLogicalH - SWEET_FB_HEIGHT) / 2;
++	/*
++	 * The panel shows the centre of the iPhone X canvas, so its edges never
++	 * reach the canvas edges and edge gestures (home swipe, Control Centre)
++	 * fail. Keep the middle 1:1 but stretch the outer fEdge panel pixels over
++	 * the cropped margin too (boot-arg sweethid_edge, 0 = plain crop).
++	 */
++	fEdge = 120;
++	PE_parse_boot_argn("sweethid_edge", &fEdge, sizeof(fEdge));
++	if (fEdge < 0 || fEdge > 400) {
++		fEdge = 0;
++	}
  	/* The digitizer covers the main display (backboardd maps it 1:1). */
  	setProperty("DisplayIntegrated", kOSBooleanTrue);
  	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+@@ -448,6 +462,23 @@ SweetHIDTouch::start(IOService *provider)
+ 	return true;
+ }
+ 
++/* Panel coordinate p in [0, n) -> canvas coordinate (canvas = n + 2 * off). */
++static int
++sweet_hid_edge_map(int p, int n, int off, int edge)
++{
++	if (off <= 0 || edge <= 0 || 2 * edge >= n) {
++		return p + off;
++	}
++	if (p < edge) {
++		return p * (edge + off) / edge;                         /* [0, edge) -> [0, edge + off) */
++	}
++	if (p >= n - edge) {
++		int q = p - (n - edge);
++		return n - edge + off + q * (edge + off) / edge;        /* -> [n - edge + off, n + 2 off) */
++	}
++	return p + off;
++}
++
+ void
+ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ {
+@@ -458,14 +489,16 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	x = x < 0 ? 0 : (x > SWEET_FB_WIDTH - 1 ? SWEET_FB_WIDTH - 1 : x);
++	y = y < 0 ? 0 : (y > SWEET_FB_HEIGHT - 1 ? SWEET_FB_HEIGHT - 1 : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+ 	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+-	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
++	int lx = sweet_hid_edge_map(x, SWEET_FB_WIDTH, fOffX, fEdge);
++	int ly = sweet_hid_edge_map(y, SWEET_FB_HEIGHT, fOffY, fEdge);
++	IOFixed nx = (IOFixed)(((int64_t)lx << 16) / fLogicalW);
++	IOFixed ny = (IOFixed)(((int64_t)ly << 16) / fLogicalH);
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 index e6c74aa..3e4e355 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
