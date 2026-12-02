@@ -34,3 +34,9 @@ Notlar:
 - **Shim deney döngüsü:** `ginkgo/shim`, `SHIM_CFLAGS=-DSPITEST ./build.sh` → yerelde saniyeler, sonuçlar iri yazıyla ekranda; donanım denemeleri 15 dakikalık CI derlemesi yerine burada.
 
 Araçlar (`ginkgo/tools`): `boot-now.sh RUN TAG "boot-args"` (imajı kurar, saati yazar, `fastboot boot`; hiçbir şey flash'lanmaz), `make-root.sh` (IPSW'den HFS+ kök imajı; sudo), `syncheck.sh` (sürücüyü göndermeden önce clang sözdizimi kontrolü), `cam-record.sh` (ikinci bir Android telefonun kamerasından scrcpy ile ekran kaydı).
+
+# Kurulum ve devam (2026-12-02)
+
+- Telefonun `boot` bölümüne kernel run 46784220013 + önerilen boot-args yazıldı; telefon güç tuşuyla iOS açıyor. Stok boot yedeği ile geri dönülebilir (`fastboot flash boot boot.img`).
+- GPU (Adreno 610) araştırması askıda: güç/saat, register erişimi, RPM GLINK istemcisi (`ginkgo/shim/rpmtest.c`), TZ zap kabulü, GPU SMMU CB0 sayfa tablosu çalışıyor; ama GPU hiç bellek isteği göndermiyor (GBIF_HALT_ACK 3, SQE başlamıyor). Sıradaki fikir: downstream KGSL `adreno_a6xx.c` incelemesi.
+- Bilinen eksik: saat her açılışta yazma anından başlıyor (RTC ofseti için çekirdek değişikliği gerekli).
