@@ -275,6 +275,23 @@ void gpu_cp_test(void)
 	con_hex2("CC", "sleep=", rd(cc + 0x1090), "gmu=", rd(cc + 0x1098));
 	con_hex2("CC", "cxgfx=", rd(cc + 0x10a4), "gmurcg=", rd(cc + 0x1124));
 
+	/*
+	 * KGSL "mem_clk" is GCC index 209 in the downstream trinket bindings:
+	 * GCC_BIMC_GPU_AXI_CLK (0x71154) - the GPU's AXI port into BIMC. It was
+	 * never enabled, so the GBIF stayed halted. Also qmip_gpu_cfg_ahb (vote
+	 * 0x7900c bit 4) and gpu_throttle_xo (0x36044).
+	 */
+	con_str("STEP", "GPU AXI to BIMC");
+	{
+		uintptr_t g = 0x01400000UL;
+		wr(g + 0x71154, rd(g + 0x71154) | 1);
+		wr(g + 0x7900c, rd(g + 0x7900c) | (1u << 4));
+		wr(g + 0x36044, rd(g + 0x36044) | 1);
+		udelay(200);
+		con_hex2("AXI", "bimc_gpu=", rd(g + 0x71154), "xo=", rd(g + 0x36044));
+		con_hex2("GBIF", "ack now=", rd(A6XX(0x3c46)), "", 0);
+	}
+
 	con_str("STEP", "hw init");
 	/*
 	 * gpucp3: GBIF_HALT 0 but GBIF_HALT_ACK 3 (client + arb halted): the GPU
