@@ -421,7 +421,7 @@ static void show_panel_args(uint64_t dtb)
 	if (!shown)
 		con_str("PANEL", "no dsi/panel word in bootargs");
 	con_skip();
-#if defined(SPITEST) || defined(MDPTEST) || defined(MDPSCALE)
+#if defined(SPITEST) || defined(MDPTEST) || defined(MDPSCALE) || defined(GPUTEST)
 	delay_ms(3000);
 #else
 	delay_ms(15000);
@@ -450,6 +450,12 @@ void shim_main(uint64_t dtb)
 
 	show_panel_args(dtb);
 
+#ifdef GPUTEST
+	stage = "gputest";
+	extern void gpu_test(void);
+	gpu_test();
+	reset(40);
+#endif
 #ifdef MDPSCALE
 	stage = "mdpscale";
 	extern void mdp_scale_test(void);
