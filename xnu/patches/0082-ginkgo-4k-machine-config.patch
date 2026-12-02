@@ -2236,7 +2236,7 @@ index 2545cf9..beef4f9 100644
  		return false;
  	}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index a62416c..c48dc64 100644
+index a62416c..19d5f57 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -86,6 +86,54 @@ class IOMobileFramebuffer : public IOService {
@@ -2294,7 +2294,7 @@ index a62416c..c48dc64 100644
  OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
  
  class IOMobileFramebufferUserClient;
-@@ -115,6 +163,19 @@ public:
+@@ -115,6 +163,29 @@ public:
  	bool          fDirty;
  	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
  	bool          fPowerOff;      /* RequestPowerChange(0) */
@@ -2306,15 +2306,25 @@ index a62416c..c48dc64 100644
 +	uint32_t      fPipeFlush;     /* its CTL_FLUSH bit */
 +	vm_offset_t   fMdp;
 +	uint32_t      fSaved[4];      /* SRC_IMG_SIZE, SRC_XY, SRC0_ADDR, YSTRIDE0 */
++	uint32_t      fSavedSize[3];  /* SRC_SIZE, OUT_SIZE, scaler OP_MODE */
 +	SweetSurface *fScanSurface;   /* surface being scanned (retained), or NULL */
++	bool          fScanned;       /* the pipe is not on the panel buffer */
 +	uint64_t      fZcFrames, fCopyFrames;
++	/* sweetfb_scale=1: show the whole logical canvas scaled to the panel (VIG QSEED3-lite) */
++	bool          fScale;
++	IOBufferMemoryDescriptor *fCanvas;      /* contiguous logical-size composition buffer */
++	uint64_t      fCanvasPA;
++	uintptr_t     fCanvasVA;
++	uint32_t      fCanvasStride;
++	bool scanBuffer(uint64_t pa, uintptr_t kva, uint32_t bpr, uint32_t w, uint32_t h,
++	    int32_t sx, int32_t sy, bool scale);
 +	bool scanSurface(SweetSurface *s, int32_t sx, int32_t sy);
 +	void scanPanel(void);
 +#endif
  	uint32_t      fFadeStep;      /* fade-out steps done while off */
  
  	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-@@ -168,6 +229,14 @@ AppleCLCD::start(IOService *provider)
+@@ -168,6 +239,14 @@ AppleCLCD::start(IOService *provider)
  	}
  	int native = 0;
  	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -2329,7 +2339,7 @@ index a62416c..c48dc64 100644
  	fLogicalW = fWidth;
  	fLogicalH = fHeight;
  	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
-@@ -176,6 +245,40 @@ AppleCLCD::start(IOService *provider)
+@@ -176,6 +255,64 @@ AppleCLCD::start(IOService *provider)
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
@@ -2350,13 +2360,37 @@ index a62416c..c48dc64 100644
 +				fSaved[1] = pr[0x08 / 4];
 +				fSaved[2] = pr[0x14 / 4];
 +				fSaved[3] = pr[0x24 / 4];
++				fSavedSize[0] = pr[0x00 / 4];
++				fSavedSize[1] = pr[0x0c / 4];
++				fSavedSize[2] = i == 0 ? pr[(0xa00 + 0x04) / 4] : 0;
 +				fZeroCopy = true;
++				int sc = 0;
++				PE_parse_boot_argn("sweetfb_scale", &sc, sizeof(sc));
++				fScale = sc != 0 && i == 0;     /* only VIG0 has a scaler */
 +				IOLog("SWEET FB: zero-copy on: pipe %d img 0x%x xy 0x%x src 0x%x ystride 0x%x\n",
 +				    i, fSaved[0], fSaved[1], fSaved[2], fSaved[3]);
 +			}
 +		}
 +		if (zc && !fZeroCopy) {
 +			IOLog("SWEET FB: zero-copy off: no MDP pipe scans 0x%llx\n", fPhys);
++		}
++		if (fScale) {
++			fCanvasStride = ((uint32_t)fLogicalW * 4 + 63) & ~63u;
++			fCanvas = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++			    kIODirectionInOut | kIOMemoryPhysicallyContiguous,
++			    (vm_size_t)fCanvasStride * fLogicalH, 0x00000000fffff000ULL);
++			IOByteCount seg = 0;
++			fCanvasPA = fCanvas ? fCanvas->getPhysicalSegment(0, &seg, kIOMemoryMapperNone) : 0;
++			fCanvasVA = fCanvas ? (uintptr_t)fCanvas->getBytesNoCopy() : 0;
++			if (!fCanvasPA || seg < (IOByteCount)fCanvasStride * fLogicalH || !fCanvasVA) {
++				IOLog("SWEET FB: scale off: no contiguous %ux%u canvas\n", fLogicalW, fLogicalH);
++				OSSafeReleaseNULL(fCanvas);
++				fScale = false;
++			} else {
++				bzero((void *)fCanvasVA, (size_t)fCanvasStride * fLogicalH);
++				IOLog("SWEET FB: scale on: canvas %ux%u stride %u at 0x%llx -> panel %ux%u\n",
++				    fLogicalW, fLogicalH, fCanvasStride, fCanvasPA, fWidth, fHeight);
++			}
 +		}
 +	}
 +	{
@@ -2370,7 +2404,7 @@ index a62416c..c48dc64 100644
  	fLock = IOLockAlloc();
  	fClients = OSArray::withCapacity(4);
  	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
-@@ -225,6 +328,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -225,6 +362,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
  	}
  	if (fb->fPowerOff) {
@@ -2382,7 +2416,7 @@ index a62416c..c48dc64 100644
  		/* Fade out: halve every channel each vsync, then black, then idle. */
  		uint32_t step = fb->fFadeStep;
  		if (step <= 6) {
-@@ -289,6 +397,61 @@ get32(const uint8_t *p, uint32_t off)
+@@ -289,6 +431,109 @@ get32(const uint8_t *p, uint32_t off)
  static uint32_t sweet_fb_swaps_logged;
  static uint64_t sweet_fb_swap_count;
  
@@ -2399,23 +2433,65 @@ index a62416c..c48dc64 100644
 +	__asm__ volatile ("dsb sy" ::: "memory");
 +}
 +
-+/* Point the scanning pipe at a contiguous surface (crop at sx,sy). */
++/*
++ * Point the scanning pipe at a contiguous buffer. Crop: the panel window at
++ * sx,sy, 1:1. Scale: the whole w x h buffer onto the panel through the VIG
++ * QSEED3-lite scaler (bilinear, phase step (1 << 21) * src / dst, preload
++ * 4/3, as Linux dpu_hw_setup_scaler3; proven in ginkgo/shim mdptest.c).
++ */
++bool
++AppleCLCD::scanBuffer(uint64_t pa, uintptr_t kva, uint32_t bpr, uint32_t w, uint32_t h,
++    int32_t sx, int32_t sy, bool scale)
++{
++	if (!kva || (pa & 63) || (bpr & 63) || bpr > 0xffff || (pa >> 32)) {
++		return false;
++	}
++	/* The CPU drew through the cache; the MDP reads RAM. */
++	FlushPoC_DcacheRegion(kva, (size_t)bpr * h);
++	volatile uint32_t *pr = (volatile uint32_t *)fMdpPipe;
++	pr[0x04 / 4] = (h << 16) | (w & 0xffff);
++	pr[0x24 / 4] = (fSaved[3] & 0xffff0000u) | bpr;
++	if (scale) {
++		volatile uint32_t *sc = (volatile uint32_t *)(fMdpPipe + 0xa00);
++		uint32_t stx = (uint32_t)(((uint64_t)1 << 21) * w / fWidth);
++		uint32_t sty = (uint32_t)(((uint64_t)1 << 21) * h / fHeight);
++		pr[0x08 / 4] = 0;
++		pr[0x00 / 4] = (h << 16) | (w & 0xffff);
++		pr[0x0c / 4] = (fHeight << 16) | fWidth;
++		sc[0x90 / 4] = 0;
++		sc[0x94 / 4] = 0;
++		sc[0x98 / 4] = 0;
++		sc[0x9c / 4] = 0;
++		sc[0x10 / 4] = stx;
++		sc[0x14 / 4] = sty;
++		sc[0x18 / 4] = stx;
++		sc[0x1c / 4] = sty;
++		sc[0x20 / 4] = 4u | (3u << 8) | (4u << 16) | (3u << 24);
++		sc[0x40 / 4] = w | (h << 16);
++		sc[0x44 / 4] = w | (h << 16);
++		sc[0x48 / 4] = fWidth | (fHeight << 16);
++		uint32_t op = fSavedSize[2] | 1u | (3u << 16) | (1u << 31);
++		if (op & (1u << 10)) {
++			op |= 1u << 29;
++		}
++		sc[0x04 / 4] = op;
++	} else {
++		pr[0x08 / 4] = ((uint32_t)sy << 16) | ((uint32_t)sx & 0xffff);
++	}
++	pr[0x14 / 4] = (uint32_t)pa;
++	ginkgo_pipe_flush(fMdp, fPipeFlush);
++	fScanned = true;
++	return true;
++}
++
 +bool
 +AppleCLCD::scanSurface(SweetSurface *s, int32_t sx, int32_t sy)
 +{
 +	uintptr_t kva = s->kernelAddress();
-+	uint64_t pa = s->contigPA + s->offset;
-+	if (!kva || (pa & 63) || (s->bytesPerRow & 63) || s->bytesPerRow > 0xffff) {
++	if (!kva || !scanBuffer(s->contigPA + s->offset, kva + s->offset, s->bytesPerRow,
++	    s->width, s->height, sx, sy, fScale)) {
 +		return false;
 +	}
-+	/* The CPU drew through the cache; the MDP reads RAM. */
-+	FlushPoC_DcacheRegion(kva + s->offset, (size_t)s->bytesPerRow * s->height);
-+	volatile uint32_t *pr = (volatile uint32_t *)fMdpPipe;
-+	pr[0x04 / 4] = (s->height << 16) | (s->width & 0xffff);
-+	pr[0x08 / 4] = ((uint32_t)sy << 16) | ((uint32_t)sx & 0xffff);
-+	pr[0x24 / 4] = (fSaved[3] & 0xffff0000u) | s->bytesPerRow;
-+	pr[0x14 / 4] = (uint32_t)pa;
-+	ginkgo_pipe_flush(fMdp, fPipeFlush);
 +	if (fScanSurface != s) {
 +		s->retain();
 +		OSSafeReleaseNULL(fScanSurface);
@@ -2424,27 +2500,33 @@ index a62416c..c48dc64 100644
 +	return true;
 +}
 +
-+/* Back to the panel buffer (copy path, console, fades). */
++/* Back to the panel buffer (console, fades). */
 +void
 +AppleCLCD::scanPanel(void)
 +{
-+	if (fScanSurface == NULL) {
++	OSSafeReleaseNULL(fScanSurface);
++	if (!fScanned) {
 +		return;
 +	}
 +	volatile uint32_t *pr = (volatile uint32_t *)fMdpPipe;
++	if (fSavedSize[2] || fScale) {
++		*(volatile uint32_t *)(fMdpPipe + 0xa00 + 0x04) = fSavedSize[2];
++	}
++	pr[0x00 / 4] = fSavedSize[0];
++	pr[0x0c / 4] = fSavedSize[1];
 +	pr[0x04 / 4] = fSaved[0];
 +	pr[0x08 / 4] = fSaved[1];
 +	pr[0x24 / 4] = fSaved[3];
 +	pr[0x14 / 4] = fSaved[2];
 +	ginkgo_pipe_flush(fMdp, fPipeFlush);
-+	OSSafeReleaseNULL(fScanSurface);
++	fScanned = false;
 +}
 +#endif
 +
  /* Copy each enabled layer's surface into the panel memory (no scaling). */
  /*
   * A swap only records the frame: copying 10 MB into the panel on every
-@@ -324,6 +487,43 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -324,6 +569,62 @@ AppleCLCD::present(const uint8_t *rec)
  		}
  	}
  
@@ -2464,11 +2546,15 @@ index a62416c..c48dc64 100644
 +			const uint8_t *b = rec + 0xc4 + 16 * only;
 +			int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
 +			int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
-+			/* full logical screen, 1:1: crop the panel window out of it */
++			/* full logical screen, 1:1: crop the panel window out of it (or scale all of it) */
 +			int32_t px = sx + fOffX - dx, py = sy + fOffY - dy;
-+			if (s != NULL && s != fSurface && s->contigPA && s->bytesPerElement == 4 &&
-+			    s->elementWidth == 1 && s->elementHeight == 1 && px >= 0 && py >= 0 &&
-+			    px + (int32_t)fWidth <= (int32_t)s->width && py + (int32_t)fHeight <= (int32_t)s->height) {
++			bool fits = fScale ?
++			    (sx == 0 && sy == 0 && dx == 0 && dy == 0 && s != NULL &&
++			    s->width == fLogicalW && s->height == fLogicalH) :
++			    (s != NULL && px >= 0 && py >= 0 && px + (int32_t)fWidth <= (int32_t)s->width &&
++			    py + (int32_t)fHeight <= (int32_t)s->height);
++			if (fits && s != fSurface && s->contigPA && s->bytesPerElement == 4 &&
++			    s->elementWidth == 1 && s->elementHeight == 1) {
 +				done = scanSurface(s, px, py);
 +			}
 +			OSSafeReleaseNULL(s);
@@ -2479,16 +2565,83 @@ index a62416c..c48dc64 100644
 +			}
 +			return;
 +		}
-+		scanPanel();
++		if (!fScale) {
++			scanPanel();
++		}
 +		if ((++fCopyFrames % 600) == 1) {
 +			IOLog("SWEET FB: copied frames %llu (layers %u), zero-copy frames %llu\n", fCopyFrames, n, fZcFrames);
 +		}
 +	}
 +#endif
++	/* Copy destination: the panel (cropped canvas) or, with sweetfb_scale, the canvas. */
++	uintptr_t dstBase = fPixels;
++	uint32_t dstStride = fRowBytes, dstW = fWidth, dstH = fHeight;
++	int32_t offX = fOffX, offY = fOffY;
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	if (fScale) {
++		dstBase = fCanvasVA;
++		dstStride = fCanvasStride;
++		dstW = fLogicalW;
++		dstH = fLogicalH;
++		offX = offY = 0;
++	}
++#endif
  	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
  		uint32_t id = get32(rec, 0x54 + 4 * layer);
  		const uint8_t *a = rec + 0x64 + 16 * layer;
-@@ -535,6 +735,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -359,9 +660,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
+ 		}
+-		/* Logical (presented) display coordinates -> panel coordinates. */
+-		dx -= fOffX;
+-		dy -= fOffY;
++		/* Logical (presented) display coordinates -> destination coordinates. */
++		dx -= offX;
++		dy -= offY;
+ 		if (dx < 0) {
+ 			sx -= dx;
+ 			w += dx;
+@@ -378,11 +679,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (h > (int32_t)s->height - sy) {
+ 			h = (int32_t)s->height - sy;
+ 		}
+-		if (w > (int32_t)fWidth - dx) {
+-			w = (int32_t)fWidth - dx;
++		if (w > (int32_t)dstW - dx) {
++			w = (int32_t)dstW - dx;
+ 		}
+-		if (h > (int32_t)fHeight - dy) {
+-			h = (int32_t)fHeight - dy;
++		if (h > (int32_t)dstH - dy) {
++			h = (int32_t)dstH - dy;
+ 		}
+ 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+ 		    (uint64_t)(sx + w) * 4;
+@@ -392,13 +693,21 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++				memcpy((void *)(dstBase + (uint64_t)(dy + y) * dstStride + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
+ 		}
+ 		s->release();
+ 	}
++#if defined(ARM64_BOARD_CONFIG_GINKGO)
++	if (fScale) {
++		OSSafeReleaseNULL(fScanSurface);
++		if (!scanBuffer(fCanvasPA, fCanvasVA, fCanvasStride, fLogicalW, fLogicalH, 0, 0, true)) {
++			scanPanel();
++		}
++	}
++#endif
+ }
+ 
+ bool
+@@ -535,6 +844,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	case kSweetFBRequestPowerChange:
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
@@ -2567,7 +2720,7 @@ index fbcdfac..cef1cd8 100644
  	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
  	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
-index 27bc49d..847268b 100644
+index 27bc49d..0f992f4 100644
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
 @@ -21,6 +21,7 @@
@@ -2578,15 +2731,16 @@ index 27bc49d..847268b 100644
  
  #include "IOHIDEventService.h"
  #include "IOHIDEventServiceUserClient.h"
-@@ -368,6 +369,7 @@ protected:
+@@ -368,6 +369,8 @@ protected:
  private:
  	IOLock *fLock;
  	int fLogicalW, fLogicalH, fOffX, fOffY;
 +	int fEdgePx;    /* panel px at each edge stretched over the cropped margin */
++	bool fScaled;   /* panel shows the whole canvas scaled: map linearly */
  	bool fDown[SWEET_TOUCH_FINGERS];
  	bool fEdge[SWEET_TOUCH_FINGERS];
  	IOFixed fX[SWEET_TOUCH_FINGERS];
-@@ -434,10 +436,22 @@ SweetHIDTouch::start(IOService *provider)
+@@ -434,10 +437,29 @@ SweetHIDTouch::start(IOService *provider)
  	}
  	int native = 0;
  	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
@@ -2610,10 +2764,17 @@ index 27bc49d..847268b 100644
 +	if (fEdgePx < 0 || fEdgePx > 400) {
 +		fEdgePx = 0;
 +	}
++	/* sweetfb_scale=1: the framebuffer scales the whole canvas onto the panel. */
++	int scale = 0;
++	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
++	fScaled = scale != 0 && !native;
++	if (fScaled) {
++		fEdgePx = 0;
++	}
  	/* The digitizer covers the main display (backboardd maps it 1:1). */
  	setProperty("DisplayIntegrated", kOSBooleanTrue);
  	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
-@@ -448,6 +462,23 @@ SweetHIDTouch::start(IOService *provider)
+@@ -448,6 +470,23 @@ SweetHIDTouch::start(IOService *provider)
  	return true;
  }
  
@@ -2637,7 +2798,7 @@ index 27bc49d..847268b 100644
  void
  SweetHIDTouch::touch(int finger, bool down, int x, int y)
  {
-@@ -458,22 +489,25 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+@@ -458,22 +497,27 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
  	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
  		return;
  	}
@@ -2651,8 +2812,10 @@ index 27bc49d..847268b 100644
  	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
 -	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
 -	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
-+	int lx = sweet_hid_edge_map(x, SWEET_FB_WIDTH, fOffX, fEdgePx);
-+	int ly = sweet_hid_edge_map(y, SWEET_FB_HEIGHT, fOffY, fEdgePx);
++	int lx = fScaled ? (int)((int64_t)x * fLogicalW / SWEET_FB_WIDTH) :
++	    sweet_hid_edge_map(x, SWEET_FB_WIDTH, fOffX, fEdgePx);
++	int ly = fScaled ? (int)((int64_t)y * fLogicalH / SWEET_FB_HEIGHT) :
++	    sweet_hid_edge_map(y, SWEET_FB_HEIGHT, fOffY, fEdgePx);
 +	IOFixed nx = (IOFixed)(((int64_t)lx << 16) / fLogicalW);
 +	IOFixed ny = (IOFixed)(((int64_t)ly << 16) / fLogicalH);
  	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
